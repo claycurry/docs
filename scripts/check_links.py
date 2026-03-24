@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-check_links.py — validate links across a Mintlify docs site.
+check_links.py — validate links across a docs site.
 
-Spawns a local Mintlify dev server (or connects to an existing one), then
-BFS-crawls all internal pages. After the crawl, every outbound href is
-evaluated: internal links are validated against the page graph (status,
-redirects, fragment IDs); external links are checked via HTTP with retries
-and optional headless-browser fallback for Cloudflare 403s.
+BFS-crawls all internal pages starting from the given URL. Every outbound
+href is evaluated: internal links are validated against the page graph
+(status, redirects, fragment IDs); external links are checked via HTTP with
+retries and optional headless-browser fallback for Cloudflare 403s.
 
 Results are written as CSV to stdout by default. Use ``--format table`` for
 a markdown table. The ``-o`` flag independently writes results to files,
@@ -16,14 +15,12 @@ Columns: status | origin | href | fragment | code | redirects | destination | re
 
 Prerequisites:
     pip install aiohttp beautifulsoup4
-    npx @mintlify/cli@latest   (installed on-demand if auto-starting server)
 
 Usage examples:
-    python3 scripts/check_links.py                          # auto-start server, check everything
-    python3 scripts/check_links.py --url http://localhost:3000  # use existing server
-    python3 scripts/check_links.py --internal-only           # skip external URL checks
-    python3 scripts/check_links.py --format table            # markdown table to stdout
-    python3 scripts/check_links.py -o report.csv -o report.md  # CSV and MD to files
+    python3 scripts/check_links.py http://localhost:3000
+    python3 scripts/check_links.py http://localhost:3000 --internal-only
+    python3 scripts/check_links.py http://localhost:3000 --format table
+    python3 scripts/check_links.py http://localhost:3000 -o report.csv -o report.md
 
 Exit codes:
     0 — all links healthy
@@ -32,11 +29,8 @@ Exit codes:
 
 import argparse
 import asyncio
-import atexit
 import csv
 import os
-import signal
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from typing import Optional
@@ -101,6 +95,7 @@ class CrawlContext:
     ext_domain_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     browser: "Browser | None" = None
     verbose: bool = False
+    ext_check_cache: dict[str, asyncio.Task] = field(default_factory=dict)
 
 
 def classify_link(href: str, base_host: str) -> str:
@@ -156,18 +151,19 @@ class SiteDirectedGraph:
         writer: "ResultWriter",
     ) -> int:
         """
-        BFS over internal pages, then evaluate all discovered links.
+        BFS over internal pages, evaluating links as they are discovered.
 
-        Phase 1: fetch all reachable internal pages (building the graph).
-        Phase 2: evaluate every outbound href in the graph via ``evaluate_link``.
-        When ``ctx.internal_only`` is True, external links are skipped in Phase 2.
+        Internal pages are fetched in BFS order. As each page's outbound hrefs
+        are discovered, evaluation tasks are fired immediately — external checks
+        run concurrently with ongoing page crawling. External URLs are
+        deduplicated via ``ctx.ext_check_cache`` so each is fetched only once.
 
         Returns the number of pages crawled.
         """
         queue: list[str] = [root_path]
         crawled_count = 0
+        eval_tasks: list[asyncio.Task] = []
 
-        # Phase 1: BFS — fetch all internal pages
         while queue:
             batch, queue = queue, []
             nodes = await asyncio.gather(*(
@@ -182,23 +178,18 @@ class SiteDirectedGraph:
                 if crawled_count % 5 == 0:
                     print(f"  Visited {crawled_count} pages...", file=sys.stderr, flush=True)
                 for href in node.outbound_hrefs:
-                    if classify_link(href, ctx.base_host) != "internal":
+                    kind = classify_link(href, ctx.base_host)
+                    if kind == "internal":
+                        dest = normalize_internal_path(urljoin(ctx.base_url, href))
+                        if not self.has_page(dest):
+                            queue.append(dest)
+                    if ctx.internal_only and kind != "internal":
                         continue
-                    dest = normalize_internal_path(urljoin(ctx.base_url, href))
-                    if not self.has_page(dest):
-                        queue.append(dest)
+                    eval_tasks.append(asyncio.ensure_future(
+                        evaluate_link(ctx, self, node.final_route, href)
+                    ))
 
-        # Phase 2: evaluate every outbound href in the graph
-        hrefs_to_eval = (
-            (origin, href)
-            for origin, node in self.pages.items()
-            for href in node.outbound_hrefs
-            if not ctx.internal_only or classify_link(href, ctx.base_host) == "internal"
-        )
-        edges = await asyncio.gather(*(
-            evaluate_link(ctx, self, origin, href)
-            for origin, href in hrefs_to_eval
-        ))
+        edges = await asyncio.gather(*eval_tasks)
         for edge in edges:
             if edge is not None:
                 if edge.result.status in ("broken", "missing_fragment"):
@@ -315,7 +306,12 @@ async def evaluate_link(
     if kind == "skip":
         return None
     if kind == "external":
-        return await check_external_link(ctx, origin, href)
+        if href not in ctx.ext_check_cache:
+            ctx.ext_check_cache[href] = asyncio.ensure_future(
+                _check_external_once(ctx, href)
+            )
+        result = await ctx.ext_check_cache[href]
+        return LinkEdge(origin, href, result)
 
     frag = urlparse(href).fragment or ""
     resolved = urljoin(ctx.base_url, href)
@@ -368,12 +364,10 @@ async def evaluate_link(
 # ---------------------------------------------------------------------------
 
 MAX_RETRIES = 6
-async def check_external_link(
-    ctx: CrawlContext,
-    origin: str,
-    href: str,
-) -> LinkEdge:
-    """Check a single external URL with retries and per-domain rate limiting."""
+
+
+async def _check_external_once(ctx: CrawlContext, href: str) -> LinkResult:
+    """Check an external URL once (shared across all origins that reference it)."""
     domain = urlparse(href).netloc
     if domain not in ctx.ext_domain_locks:
         ctx.ext_domain_locks[domain] = asyncio.Lock()
@@ -400,7 +394,7 @@ async def check_external_link(
     if result.redirect_chain and result.redirect_chain[-1][1] == 403 and ctx.browser is not None:
         result = await _do_browser_check(ctx.browser, href, ctx.timeout)
 
-    return LinkEdge(origin, href, result)
+    return result
 
 
 async def _do_external_check(
@@ -704,70 +698,23 @@ async def run_crawl(
 
 
 # ---------------------------------------------------------------------------
-# Server management
-# ---------------------------------------------------------------------------
-
-def start_server(port: int, docs_dir: str) -> subprocess.Popen:
-    """Launch `npx @mintlify/cli@latest dev` in the background."""
-    print(f"Starting Mintlify dev server on port {port}...", file=sys.stderr)
-    proc = subprocess.Popen(
-        ["npx", "@mintlify/cli@latest", "dev", "--port", str(port)],
-        cwd=docs_dir,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        preexec_fn=os.setsid,
-    )
-
-    def cleanup():
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (ProcessLookupError, OSError):
-            pass
-
-    atexit.register(cleanup)
-    return proc
-
-
-async def wait_for_server(base_url: str, timeout: int = 120):
-    """Block until the server responds with HTTP 200 on the root path."""
-    deadline = asyncio.get_event_loop().time() + timeout
-    async with aiohttp.ClientSession() as session:
-        while asyncio.get_event_loop().time() < deadline:
-            try:
-                async with session.get(base_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    if resp.status == 200:
-                        print(f"Server ready at {base_url}", file=sys.stderr)
-                        return
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                pass
-            await asyncio.sleep(2)
-    print("Timed out waiting for server to start.", file=sys.stderr)
-    sys.exit(1)
-
-
-# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Crawl a Mintlify docs site and check all links.",
+        description="Crawl a docs site and check all links.",
         epilog="""
 examples:
-  %(prog)s                                  Auto-start server, check everything
-  %(prog)s --url http://localhost:3000       Use existing server
-  %(prog)s --internal-only                  Skip external URL checks
-  %(prog)s --format csv > report.csv        Export as CSV to stdout
-  %(prog)s -o report.csv -o report.md       Tree to stdout + CSV and MD to files
-  %(prog)s --format csv -o report.md        CSV to stdout + MD to file
+  %(prog)s http://localhost:3000              Check all links
+  %(prog)s http://localhost:3000 --internal-only  Skip external URL checks
+  %(prog)s http://localhost:3000 --format csv > report.csv
+  %(prog)s http://localhost:3000 -o report.csv -o report.md
         """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    server_group = parser.add_argument_group("server")
-    server_group.add_argument("--url", help="Base URL of an already-running server.")
-    server_group.add_argument("--port", type=int, default=3100, help="Port for auto-started server (default: 3100).")
-    server_group.add_argument("--dir", default=".", help="Docs directory for the auto-started server.")
+    parser.add_argument("url", help="Base URL of the site to check.")
 
     scope_group = parser.add_argument_group("scope")
     scope_group.add_argument("--internal-only", action="store_true", help="Only report internal link results.")
@@ -789,33 +736,18 @@ examples:
 
 async def main():
     args = build_parser().parse_args()
+    base_url = args.url.rstrip("/")
 
-    if args.url:
-        base_url = args.url.rstrip("/")
-        server_proc = None
-    else:
-        base_url = f"http://localhost:{args.port}"
-        server_proc = start_server(args.port, os.path.abspath(args.dir))
-        await wait_for_server(base_url)
-
-    try:
-        # 2. Crawl
-        use_browser = HAS_PLAYWRIGHT and not args.no_browser and not args.internal_only
-        await run_crawl(
-            base_url,
-            ResultWriter(fmt=args.fmt, output_paths=args.output),
-            concurrency=args.concurrency,
-            timeout=args.timeout,
-            internal_only=args.internal_only,
-            use_browser=use_browser,
-            verbose=args.verbose,
-        )
-    finally:
-        if server_proc:
-            try:
-                os.killpg(os.getpgid(server_proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, OSError):
-                pass
+    use_browser = HAS_PLAYWRIGHT and not args.no_browser and not args.internal_only
+    await run_crawl(
+        base_url,
+        ResultWriter(fmt=args.fmt, output_paths=args.output),
+        concurrency=args.concurrency,
+        timeout=args.timeout,
+        internal_only=args.internal_only,
+        use_browser=use_browser,
+        verbose=args.verbose,
+    )
 
 
 if __name__ == "__main__":
