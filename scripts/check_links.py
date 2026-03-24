@@ -17,6 +17,7 @@ Prerequisites:
     pip install aiohttp beautifulsoup4
 
 Usage examples:
+    npx mintlify dev
     python3 scripts/check_links.py http://localhost:3000
     python3 scripts/check_links.py http://localhost:3000 --internal-only
     python3 scripts/check_links.py http://localhost:3000 --format table
@@ -30,6 +31,7 @@ Exit codes:
 import argparse
 import asyncio
 import csv
+import logging
 import os
 import sys
 from dataclasses import dataclass, field
@@ -96,6 +98,7 @@ class CrawlContext:
     browser: "Browser | None" = None
     verbose: bool = False
     ext_check_cache: dict[str, asyncio.Task] = field(default_factory=dict)
+    int_semaphore: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(5))
 
 
 def classify_link(href: str, base_host: str) -> str:
@@ -225,64 +228,66 @@ async def fetch_page(
         return graph.get_page(href)
     if ctx.verbose:
         print(f"  FETCH {urljoin(ctx.base_url, href)}", file=sys.stderr, flush=True)
-    try:
-        current_url = urljoin(ctx.base_url, href)
-        html = None
-        chain: list[list] = []  # [[route, status_code], ...]
+    current_url = urljoin(ctx.base_url, href)
+    html = None
+    code = None
+    chain: list[list] = []  # [[route, status_code], ...]
 
+    try:
         for _ in range(11):  # max 10 redirects
-            async with ctx.session.get(
+            async with ctx.int_semaphore, ctx.session.get(
                 current_url,
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=ctx.timeout),
             ) as resp:
-                current_url = str(resp.url.raw_path) if ctx.base_url.rstrip('/').endswith(resp.url.authority) else resp.url
                 code = resp.status
-                chain.append([current_url, code])
+                is_internal = ctx.base_url.rstrip('/').endswith(resp.url.authority)
+                route = str(resp.url.raw_path) if is_internal else str(resp.url)
+                chain.append([route, code])
 
                 if 300 <= code < 400:
                     location = resp.headers.get("Location")
                     if not location:
                         break
+                    current_url = urljoin(current_url, location)
                     continue
 
                 if code == 200:
                     html = await resp.text()
-                    break
 
-        if html is None:
-            node = PageNode(
-                final_route=chain[-1][0],
-                status_code=chain[-1][1],
-                element_ids=set(),
-                redirect_chain=chain,
-            )
-            graph.add_page(href, node)
-            return node
+                break
 
-        soup = BeautifulSoup(html, "html.parser")
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        print(f"  ERROR fetching {current_url}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        if ctx.verbose:
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+
+    final_route = normalize_internal_path(current_url)
+
+    if html is None:
         node = PageNode(
-            final_route=chain[-1][0],
-            status_code=chain[-1][1],
-            element_ids={tag["id"] for tag in soup.find_all(id=True)},
-            redirect_chain=chain,
-            outbound_hrefs=(
-                [tag["href"] for tag in soup.find_all("a", href=True)]
-                if discover_links else []
-            ),
-        )
-        graph.add_page(href, node)
-        return node
-
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        node = PageNode(
-            final_route=href,
-            status_code=None,
+            final_route=final_route,
+            status_code=code,
             element_ids=set(),
-            redirect_chain=[],
+            redirect_chain=chain,
         )
         graph.add_page(href, node)
-        return None
+        return node if code is not None else None
+
+    soup = BeautifulSoup(html, "html.parser")
+    node = PageNode(
+        final_route=final_route,
+        status_code=code,
+        element_ids={tag["id"] for tag in soup.find_all(id=True)},
+        redirect_chain=chain,
+        outbound_hrefs=(
+            [tag["href"] for tag in soup.find_all("a", href=True)]
+            if discover_links else []
+        ),
+    )
+    graph.add_page(href, node)
+    return node
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +319,8 @@ async def evaluate_link(
         return LinkEdge(origin, href, result)
 
     frag = urlparse(href).fragment or ""
-    resolved = urljoin(ctx.base_url, href)
+    origin_url = urljoin(ctx.base_url, origin)
+    resolved = urljoin(origin_url, href)
     dest_norm = normalize_internal_path(resolved)
 
     # Fetch destination on demand if not yet in graph
@@ -567,8 +573,9 @@ class ResultWriter:
             self._write_md(file)
 
     def finish(self):
-        # Write to stdout
-        self._write_to(self._fmt, sys.stdout)
+        # Write to stdout only when no output files are specified
+        if not self._output_paths:
+            self._write_to(self._fmt, sys.stdout)
 
         # Write to output files
         for path in self._output_paths:
@@ -642,6 +649,7 @@ async def run_crawl(
     internal_only: bool,
     use_browser: bool = False,
     verbose: bool = False,
+    start_path: str = "/",
 ) -> SiteDirectedGraph:
     """
     Run the full crawl and link-checking pipeline.
@@ -682,7 +690,7 @@ async def run_crawl(
                 verbose=verbose,
             )
             print("Crawling site for links...", file=sys.stderr)
-            crawled_count = await graph.traverse_bfs("/", ctx, writer)
+            crawled_count = await graph.traverse_bfs(start_path, ctx, writer)
             print(f"  Crawled {crawled_count} pages total.", file=sys.stderr)
 
         has_broken = writer.finish()
@@ -736,7 +744,13 @@ examples:
 
 async def main():
     args = build_parser().parse_args()
-    base_url = args.url.rstrip("/")
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    parsed = urlparse(args.url)
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    start_path = parsed.path.rstrip("/") or "/"
 
     use_browser = HAS_PLAYWRIGHT and not args.no_browser and not args.internal_only
     await run_crawl(
@@ -747,6 +761,7 @@ async def main():
         internal_only=args.internal_only,
         use_browser=use_browser,
         verbose=args.verbose,
+        start_path=start_path,
     )
 
 
