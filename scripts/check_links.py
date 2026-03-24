@@ -1014,23 +1014,22 @@ async def main():
             counts[s] = counts.get(s, 0) + 1
 
         # Print summary table
-        sw = max(len(s) for s in counts)  # status column width
-        cw = max(len(f"{v:,}") for v in counts.values())  # count column width
+        sw = max(len(s) for s in counts)
+        cw = max(len("{:,}".format(v)) for v in counts.values())
         sw = max(sw, len("Status"))
         cw = max(cw, len("Count"))
 
-        top    = f"  \u250c\u2500{''.join('\u2500' * (sw + 2))}\u252c\u2500{''.join('\u2500' * (cw + 2))}\u2510"
-        hdr    = f"  \u2502 {'Status'.center(sw)} \u2502 {'Count'.center(cw)} \u2502"
-        sep    = f"  \u251c\u2500{''.join('\u2500' * (sw + 2))}\u253c\u2500{''.join('\u2500' * (cw + 2))}\u2524"
-        bottom = f"  \u2514\u2500{''.join('\u2500' * (sw + 2))}\u2534\u2500{''.join('\u2500' * (cw + 2))}\u2518"
+        h = "\u2500"  # ─
+        sbar = h * (sw + 2)
+        cbar = h * (cw + 2)
 
         print("", file=sys.stderr)
-        print(top, file=sys.stderr)
-        print(hdr, file=sys.stderr)
+        print("  \u250c" + sbar + "\u252c" + cbar + "\u2510", file=sys.stderr)
+        print("  \u2502 " + "Status".center(sw) + " \u2502 " + "Count".center(cw) + " \u2502", file=sys.stderr)
         for status, count in counts.items():
-            print(sep, file=sys.stderr)
-            print(f"  \u2502 {status.ljust(sw)} \u2502 {f'{count:,}'.ljust(cw)} \u2502", file=sys.stderr)
-        print(bottom, file=sys.stderr)
+            print("  \u251c" + sbar + "\u253c" + cbar + "\u2524", file=sys.stderr)
+            print("  \u2502 " + status.ljust(sw) + " \u2502 " + "{:,}".format(count).ljust(cw) + " \u2502", file=sys.stderr)
+        print("  \u2514" + sbar + "\u2534" + cbar + "\u2518", file=sys.stderr)
 
         if counts.get("broken", 0) > 0:
             sys.exit(1)
