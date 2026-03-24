@@ -361,7 +361,7 @@ async def evaluate_internal_link(
             return LinkEdge(origin, href, frag, result)
         # Fragment exists on the destination page
         status = "redirect" if is_redirect else "ok"
-        resolution = f"Update href to {dest_route}#{frag}" if is_redirect else ""
+        resolution = f"Remove link or update href to {dest_route}#{frag}" if is_redirect else ""
         result = LinkResult(
             status=status,
             destination=dest_route,
@@ -373,7 +373,7 @@ async def evaluate_internal_link(
 
     # No fragment — page-level check only
     status = "redirect" if is_redirect else "ok"
-    resolution = f"Update href to {dest_route}" if is_redirect else ""
+    resolution = f"Remove link or update href to {dest_route}" if is_redirect else ""
     result = LinkResult(
         status=status,
         destination=dest_route,
@@ -433,6 +433,8 @@ async def crawl_site(
         if soup is None:
             return
 
+        # Collect internal links to evaluate in parallel
+        internal_links: list[tuple[str, str]] = []  # (raw_href, frag)
         for tag in soup.find_all("a", href=True):
             if writer.limit_reached:
                 break
@@ -445,18 +447,11 @@ async def crawl_site(
             frag = urlparse(raw_href).fragment or ""
 
             if kind == "internal" and not external_only:
-                # Deduplicate
                 key = (effective_origin, raw_href)
                 if key in seen_internal:
                     continue
                 seen_internal.add(key)
-
-                edge = await evaluate_internal_link(
-                    session, base_url, graph, semaphore, page_soups,
-                    effective_origin, raw_href, frag,
-                )
-                node.outbound_links.append(edge)
-                writer.write_result(edge)
+                internal_links.append((raw_href, frag))
 
                 # Enqueue destination for BFS if not yet visited
                 resolved = urljoin(base_url, raw_href)
@@ -467,6 +462,19 @@ async def crawl_site(
 
             elif kind == "external" and on_external_link:
                 on_external_link(effective_origin, raw_href)
+
+        # Evaluate all internal links from this page in parallel
+        if internal_links:
+            edges = await asyncio.gather(*(
+                evaluate_internal_link(
+                    session, base_url, graph, semaphore, page_soups,
+                    effective_origin, href, frag,
+                )
+                for href, frag in internal_links
+            ))
+            for edge in edges:
+                node.outbound_links.append(edge)
+                writer.write_result(edge)
 
     # BFS: process pages in waves
     while not queue.empty():
@@ -578,7 +586,7 @@ async def _do_external_check(
 
         if final_code and 200 <= final_code < 300:
             status = "redirect" if len(chain) > 1 else "ok"
-            resolution = f"Update href to {final_url}" if len(chain) > 1 else ""
+            resolution = f"Remove link or update href to {final_url}" if len(chain) > 1 else ""
             return LinkResult(
                 status=status,
                 destination=final_url,
