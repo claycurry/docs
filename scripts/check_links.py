@@ -105,120 +105,100 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# Data structures
+# Site - Directed Graph structure
 # ---------------------------------------------------------------------------
 
-@dataclass
-class LinkResult:
-    """The outcome of checking a single link."""
-    status: str              # "ok", "redirect", "broken", or "missing_fragment"
-    destination: str         # final_route of the terminal page the link resolves to
-    fragment: str = ""       # the #fragment if it exists on the destination page; "" otherwise
-    redirect_chain: list = field(default_factory=list)  # list of [route, status_code] pairs per hop
-    resolution_steps: str = ""  # human-readable fix suggestion; "" when healthy
 
-
-@dataclass
-class LinkEdge:
-    """A directed edge: one href discovered on a page."""
-    origin: str              # normalized route of the page where the href was found
-    href: str                # raw href attribute value from the <a> tag
-    fragment: str            # the #fragment portion of href, or "" if none
-    result: LinkResult       # evaluation outcome
-
-
-@dataclass
 class PageNode:
-    """A node in the link graph: one crawled page."""
-    final_route: str                    # normalized path after following all redirects
-    element_ids: set[str]               # all id="" attribute values in the HTML; used for #fragment validation
-    redirect_chain: list                # [[route, status_code], ...] hops taken to reach final_route
-    outbound_links: list[LinkEdge]      # internal links found on this page, each with evaluation result
+    """A node in the link graph: one **crawled** page."""
+    final_route: str                 # normalized path (no fragments) after following all redirects
+    status_code: int               # http
+    element_ids: set[str]          # all id="" attribute values in the HTML; used for #fragment validation
+    outbound_links: list[str]      # raw href strings (fragment included) found on this page
+
+    def __init__(self, final_route, status_code = None, element_ids = None, outbound_links = None):
+        self.final_route = final_route
+        self.status_code = status_code
+        self.element_ids = element_ids
+        self.outbound_links = outbound_links
+
+    def hydrate_page(self):
+        node = fetch_page()
 
 
-class LinkGraph:
+    def get_status_code(self):
+        if self.status_code is None:
+            self.hydrate_page() 
+
+
+    def get_neighbors(self):
+        if self.outbound_links is not None:
+            return self.outbound_links
+
+
+class LinkResult:
+    """The directed edge represeting the outcome of checking a single link."""
+    origin: PageNode         # normalized route of the page where the href was found
+    destination: PageNode         # final_route of the terminal page the link resolves to
+    href: str                # raw href attribute value from the <a>, including #fragment portion
+    
+    redirect_chain: list = field(default_factory=list)  # list of [route, status_code] pairs per hop
+    resolution_message: str = ""  # human-readable fix suggestion; "" when healthy
+
+    def get_fragment(self):
+        href_fragment = urlparse(self.href).fragment
+        dest_fragments = self.destination.element_ids
+        return href_fragment if href_fragment in dest_fragments else ""
+
+    def classify_link(href: str, base_host: str) -> str:
+        """Classify a link as 'internal', 'external', or 'skip'."""
+        if not href:
+            return "skip"
+        parsed = urlparse(href)
+        if parsed.scheme in ("http", "https"):
+            if parsed.hostname == base_host:
+                return "internal"
+            else:
+                return "external"
+        else:
+            return "skip"
+        
+
+class SiteDirectedGraph:
     """Graph of pages and links built incrementally during the crawl."""
 
     def __init__(self):
-        self.pages: dict[str, PageNode] = {}  # normalized route -> PageNode
+        self.pages: dict[str, PageNode] = {}  # for evaluating to a PageNode
+        self.links: set[LinkResult] = {} # 
 
     def has_page(self, route: str) -> bool:
         return route in self.pages
 
     def get_page(self, route: str) -> Optional[PageNode]:
         return self.pages.get(route)
+    
+    def get_links(self, node: PageNode):
+        if (PageNode.outbound_links):
+            return PageNode.outbound_links
+        
+    def traverse_bfs(
+            self, 
+            root_url: str,
+            base_url: str, # decides the children PageNodes to be followed 
 
-    def add_page(self, node: PageNode) -> None:
-        self.pages[node.final_route] = node
+            ):
 
+        if root_url not in self.pages:
+            self.pages[root_url] = PageNode(root_url)
 
-# ---------------------------------------------------------------------------
-# Server management
-# ---------------------------------------------------------------------------
+        visited = []
+        to_visit = [root_url]
 
-def start_server(port: int, docs_dir: str) -> subprocess.Popen:
-    """Launch `npx @mintlify/cli@latest dev` in the background."""
-    print(f"Starting Mintlify dev server on port {port}...", file=sys.stderr)
-    proc = subprocess.Popen(
-        ["npx", "@mintlify/cli@latest", "dev", "--port", str(port)],
-        cwd=docs_dir,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        preexec_fn=os.setsid,
-    )
-
-    def cleanup():
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (ProcessLookupError, OSError):
-            pass
-
-    atexit.register(cleanup)
-    return proc
-
-
-async def wait_for_server(base_url: str, timeout: int = 120):
-    """Block until the server responds with HTTP 200 on the root path."""
-    deadline = asyncio.get_event_loop().time() + timeout
-    async with aiohttp.ClientSession() as session:
-        while asyncio.get_event_loop().time() < deadline:
-            try:
-                async with session.get(base_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    if resp.status == 200:
-                        print(f"Server ready at {base_url}", file=sys.stderr)
-                        return
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                pass
-            await asyncio.sleep(2)
-    print("Timed out waiting for server to start.", file=sys.stderr)
-    sys.exit(1)
-
-
-# ---------------------------------------------------------------------------
-# Link classification
-# ---------------------------------------------------------------------------
-
-SKIP_SCHEMES = {"mailto", "tel", "javascript"}
-
-
-def classify_link(href: str, base_host: str) -> str:
-    """Classify a link as 'internal', 'external', or 'skip'."""
-    if not href or href.startswith("#"):
-        return "skip"
-    parsed = urlparse(href)
-    if parsed.scheme in SKIP_SCHEMES:
-        return "skip"
-    if parsed.scheme in ("http", "https"):
-        if parsed.hostname == base_host:
-            return "internal"
-        return "external"
-    return "internal"
-
-
-def normalize_internal_path(href: str) -> str:
-    """Normalize an internal URL to a canonical path for deduplication."""
-    parsed = urlparse(href)
-    return parsed.path.rstrip("/") or "/"
+        while to_visit.count > 0:
+            page = to_visit.pop()
+            if page in visited:
+                continue
+            visited.insert(page)
 
 
 # ---------------------------------------------------------------------------
@@ -227,10 +207,10 @@ def normalize_internal_path(href: str) -> str:
 
 async def fetch_page(
     session: aiohttp.ClientSession,
+    href: str,
     base_url: str,
-    path: str,
     semaphore: asyncio.Semaphore,
-    graph: LinkGraph,
+    graph: SiteDirectedGraph,
     page_soups: dict[str, BeautifulSoup],
 ) -> Optional[PageNode]:
     """
@@ -243,24 +223,21 @@ async def fetch_page(
     Returns the PageNode, or None if the page is unreachable.
     Does NOT discover outbound links — that's the caller's job.
     """
-    url = urljoin(base_url, path)
-    norm = normalize_internal_path(url)
 
     # Already fetched (e.g. on-demand for fragment check)
-    if graph.has_page(norm):
-        return graph.get_page(norm)
-
     try:
         async with semaphore:
-            chain: list[list] = []  # [[route, status_code], ...]
-            current_url = url
+            current_url = urljoin(base_url, href)
             html = None
+            chain: list[list] = []  # [[route, status_code], ...]
+
+            # TODO: wrap this inside threadpool
 
             for _ in range(11):  # max 10 redirects
                 async with session.get(
                     current_url,
                     allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=15),
+                    timeout=aiohttp.ClientTimeout(total=10),
                 ) as resp:
                     code = resp.status
                     route = normalize_internal_path(current_url)
@@ -281,8 +258,15 @@ async def fetch_page(
 
             if html is None:
                 # Page is broken — still register it so we don't re-fetch
-                node = PageNode(final_route=final_route, element_ids=set(), redirect_chain=chain, outbound_links=[])
+                node = PageNode(
+                    final_route=final_route, 
+                    element_ids=set(), 
+                    redirect_chain=chain, 
+                    outbound_links=[]
+                )
                 graph.add_page(node)
+                
+                
                 # Also register under the original norm if it differs (redirect)
                 if norm != final_route:
                     graph.pages[norm] = node
@@ -291,7 +275,14 @@ async def fetch_page(
             soup = BeautifulSoup(html, "html.parser")
             element_ids = {tag["id"] for tag in soup.find_all(id=True)}
 
-            node = PageNode(final_route=final_route, element_ids=element_ids, redirect_chain=chain, outbound_links=[])
+            node = PageNode(
+                final_route=final_route, 
+                element_ids=element_ids, 
+                redirect_chain=chain,                 
+                outbound_links=None
+            )
+
+
             graph.add_page(node)
             if norm != final_route:
                 graph.pages[norm] = node
@@ -299,9 +290,24 @@ async def fetch_page(
             return node
 
     except (aiohttp.ClientError, asyncio.TimeoutError):
-        node = PageNode(final_route=norm, element_ids=set(), redirect_chain=[], outbound_links=[])
+        node = PageNode(
+            final_route=norm, 
+            element_ids=set(), 
+            redirect_chain=[], 
+            outbound_links=[]
+        )
         graph.add_page(node)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Link classification
+# ---------------------------------------------------------------------------
+
+def normalize_internal_path(href: str) -> str:
+    """Normalize an internal URL to a canonical path for deduplication."""
+    parsed = urlparse(href)
+    return parsed.path.rstrip("/") or "/"
 
 
 # ---------------------------------------------------------------------------
@@ -311,7 +317,7 @@ async def fetch_page(
 async def evaluate_internal_link(
     session: aiohttp.ClientSession,
     base_url: str,
-    graph: LinkGraph,
+    graph: SiteDirectedGraph,
     semaphore: asyncio.Semaphore,
     page_soups: dict[str, BeautifulSoup],
     origin: str,
@@ -355,7 +361,7 @@ async def evaluate_internal_link(
                 status="missing_fragment",
                 destination=dest_route,
                 fragment="",
-                redirect_chain=chain if is_redirect else [],
+                redirect_chain=chain,
                 resolution_steps=f"Fragment '#{frag}' not found on destination page",
             )
             return LinkEdge(origin, href, frag, result)
@@ -366,7 +372,7 @@ async def evaluate_internal_link(
             status=status,
             destination=dest_route,
             fragment=frag,
-            redirect_chain=chain if is_redirect else [],
+            redirect_chain=chain,
             resolution_steps=resolution,
         )
         return LinkEdge(origin, href, frag, result)
@@ -377,7 +383,7 @@ async def evaluate_internal_link(
     result = LinkResult(
         status=status,
         destination=dest_route,
-        redirect_chain=chain if is_redirect else [],
+        redirect_chain=chain,
         resolution_steps=resolution,
     )
     return LinkEdge(origin, href, frag, result)
@@ -394,16 +400,16 @@ async def crawl_site(
     writer: "ResultWriter",
     on_external_link=None,
     external_only: bool = False,
-) -> LinkGraph:
+) -> SiteDirectedGraph:
     """
-    Crawl the site breadth-first starting from "/", building a LinkGraph.
+    Crawl the site breadth-first starting from "/", building a SiteDirectedGraph.
 
     Internal links are evaluated inline as each page is crawled, streaming
     results to the writer immediately. External links are handed off via
     the on_external_link callback for concurrent checking.
     """
     base_host = urlparse(base_url).hostname
-    graph = LinkGraph()
+    graph = SiteDirectedGraph()
     page_soups: dict[str, BeautifulSoup] = {}
 
     visited: set[str] = set()
@@ -656,48 +662,6 @@ async def _do_browser_check(
 REPORT_HEADERS = ["status", "origin", "href", "fragment", "code", "redirects", "destination", "resolution steps"]
 
 
-def _format_redirect_chain(chain: list) -> str:
-    """Format a redirect chain as '(route, code) -> (route, code) -> ...'."""
-    if not chain:
-        return "-"
-    return " -> ".join(f"({route}, {code})" for route, code in chain)
-
-
-def _edge_to_row(edge: LinkEdge) -> list[str]:
-    """Convert a LinkEdge to a list of cell strings for tabular output."""
-    r = edge.result
-    dest_display = r.destination
-    if r.fragment:
-        dest_display += "#" + r.fragment
-    code = str(r.redirect_chain[-1][1]) if r.redirect_chain else "-"
-    redirects = _format_redirect_chain(r.redirect_chain)
-    return [
-        r.status,
-        edge.origin,
-        edge.href,
-        edge.fragment or "-",
-        code,
-        redirects,
-        dest_display,
-        r.resolution_steps or "-",
-    ]
-
-
-def _origin_to_file(origin: str) -> str:
-    """Convert a route like '/x-api/overview' to 'x-api/overview.mdx'."""
-    f = origin.lstrip("/")
-    return f"{f}.mdx" if f else "index.mdx"
-
-
-def _display_href(edge: LinkEdge) -> str:
-    """Truncate an href to its route for tree display."""
-    parsed = urlparse(edge.href)
-    h = parsed.path or edge.href
-    if parsed.fragment:
-        h += "#" + parsed.fragment
-    return h
-
-
 class ResultStream(Protocol):
     """Common interface for all output streams."""
     def write_result(self, edge: LinkEdge) -> None: ...
@@ -715,16 +679,31 @@ class TreeStream:
         self._broken_origins: set[str] = set()
         self._frag_origins: set[str] = set()
 
+    @staticmethod
+    def _origin_to_file(origin: str) -> str:
+        """Convert a route like '/x-api/overview' to 'x-api/overview.mdx'."""
+        f = origin.lstrip("/")
+        return f"{f}.mdx" if f else "index.mdx"
+
+    @staticmethod
+    def _display_href(edge: LinkEdge) -> str:
+        """Truncate an href to its route for tree display."""
+        parsed = urlparse(edge.href)
+        h = parsed.path or edge.href
+        if parsed.fragment:
+            h += "#" + parsed.fragment
+        return h
+
     def write_result(self, edge: LinkEdge):
         if edge.result.status not in ("broken", "missing_fragment"):
             return
-        origin_file = _origin_to_file(edge.origin)
+        origin_file = self._origin_to_file(edge.origin)
         if origin_file != self._current_origin:
             if self._current_origin is not None:
                 print("", file=self._file, flush=True)
             self._current_origin = origin_file
             print(origin_file, file=self._file, flush=True)
-        print(f" \u23bf  {_display_href(edge)}", file=self._file, flush=True)
+        print(f" \u23bf  {self._display_href(edge)}", file=self._file, flush=True)
         if edge.result.status == "broken":
             self._broken_count += 1
             self._broken_origins.add(edge.origin)
@@ -751,18 +730,53 @@ class TreeStream:
             )
 
 
-class CsvStream:
+class _TabularMixin:
+    """Shared formatting logic for CSV and Markdown table streams."""
+
+    @staticmethod
+    def _format_redirect_chain(chain: list) -> str:
+        """Format a redirect chain as '(route, code) -> (route, code) -> ...'."""
+        if not chain:
+            return "-"
+        return " -> ".join("({}, {})".format(route, code) for route, code in chain)
+
+    @staticmethod
+    def _edge_to_row(edge: LinkEdge) -> list[str]:
+        """Convert a LinkEdge to a list of cell strings for tabular output."""
+        r = edge.result
+        dest_display = r.destination
+        if r.fragment:
+            dest_display += "#" + r.fragment
+        code = str(r.redirect_chain[-1][1]) if r.redirect_chain else "-"
+        redirects = _TabularMixin._format_redirect_chain(r.redirect_chain) if len(r.redirect_chain) > 1 else "-"
+        return [
+            r.status,
+            edge.origin,
+            edge.href,
+            edge.fragment or "-",
+            code,
+            redirects,
+            dest_display,
+            r.resolution_steps or "-",
+        ]
+
+
+class CsvStream(_TabularMixin):
     """Streams CSV rows incrementally, flushing after each write."""
 
-    def __init__(self, file=None):
-        self._file = file or sys.stdout
-        self._owns_file = file is not None and file is not sys.stdout
+    def __init__(self, path: Optional[str] = None):
+        if path:
+            self._file = open(path, "w", newline="")
+            self._owns_file = True
+        else:
+            self._file = sys.stdout
+            self._owns_file = False
         self._writer = csv.writer(self._file)
         self._writer.writerow(REPORT_HEADERS)
         self._file.flush()
 
     def write_result(self, edge: LinkEdge):
-        row = [cell.replace("\n", "\\n").replace("\r", "") for cell in _edge_to_row(edge)]
+        row = [cell.replace("\n", "\\n").replace("\r", "") for cell in self._edge_to_row(edge)]
         self._writer.writerow(row)
         self._file.flush()
 
@@ -771,12 +785,16 @@ class CsvStream:
             self._file.close()
 
 
-class MdStream:
+class MdStream(_TabularMixin):
     """Streams markdown table rows incrementally, flushing after each write."""
 
-    def __init__(self, file=None):
-        self._file = file or sys.stdout
-        self._owns_file = file is not None and file is not sys.stdout
+    def __init__(self, path: Optional[str] = None):
+        if path:
+            self._file = open(path, "w")
+            self._owns_file = True
+        else:
+            self._file = sys.stdout
+            self._owns_file = False
         self._wrote_header = False
 
     def _fmt_row(self, cells: list[str]) -> str:
@@ -787,7 +805,7 @@ class MdStream:
             print(self._fmt_row(REPORT_HEADERS), file=self._file, flush=True)
             print(self._fmt_row(["---"] * len(REPORT_HEADERS)), file=self._file, flush=True)
             self._wrote_header = True
-        print(self._fmt_row(_edge_to_row(edge)), file=self._file, flush=True)
+        print(self._fmt_row(self._edge_to_row(edge)), file=self._file, flush=True)
 
     def finish(self):
         if self._owns_file:
@@ -836,7 +854,7 @@ async def run_crawl(
     internal_only: bool,
     external_only: bool,
     browser=None,
-) -> LinkGraph:
+) -> SiteDirectedGraph:
     """
     Run the full crawl and link-checking pipeline.
 
@@ -913,6 +931,48 @@ async def run_crawl(
 
 
 # ---------------------------------------------------------------------------
+# Server management
+# ---------------------------------------------------------------------------
+
+def start_server(port: int, docs_dir: str) -> subprocess.Popen:
+    """Launch `npx @mintlify/cli@latest dev` in the background."""
+    print(f"Starting Mintlify dev server on port {port}...", file=sys.stderr)
+    proc = subprocess.Popen(
+        ["npx", "@mintlify/cli@latest", "dev", "--port", str(port)],
+        cwd=docs_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        preexec_fn=os.setsid,
+    )
+
+    def cleanup():
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, OSError):
+            pass
+
+    atexit.register(cleanup)
+    return proc
+
+
+async def wait_for_server(base_url: str, timeout: int = 120):
+    """Block until the server responds with HTTP 200 on the root path."""
+    deadline = asyncio.get_event_loop().time() + timeout
+    async with aiohttp.ClientSession() as session:
+        while asyncio.get_event_loop().time() < deadline:
+            try:
+                async with session.get(base_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    if resp.status == 200:
+                        print(f"Server ready at {base_url}", file=sys.stderr)
+                        return
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                pass
+            await asyncio.sleep(2)
+    print("Timed out waiting for server to start.", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -959,18 +1019,17 @@ async def main():
     args = build_parser().parse_args()
 
     streams: list[ResultStream] = []
-    if args.fmt == "tree":
-        streams.append(TreeStream())
-    elif args.fmt == "csv":
-        streams.append(CsvStream())
-    elif args.fmt == "table":
-        streams.append(MdStream())
 
+    # stdout stream based on --format
+    fmt_map = {"tree": TreeStream, "csv": CsvStream, "table": MdStream}
+    streams.append(fmt_map[args.fmt]())
+
+    # file streams from -o (format inferred from extension)
     for path in args.output:
         if path.endswith(".md"):
-            streams.append(MdStream(open(path, "w")))
+            streams.append(MdStream(path))
         else:
-            streams.append(CsvStream(open(path, "w", newline="")))
+            streams.append(CsvStream(path))
 
     writer = ResultWriter(streams, limit=args.limit)
 
