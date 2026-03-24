@@ -125,7 +125,7 @@ class LinkEdge:
     origin: str
     href: str
     fragment: str
-    result: LinkResult
+    result: Optional[LinkResult]
 
 
 @dataclass
@@ -134,8 +134,8 @@ class PageNode:
     final_route: str
     status_code: Optional[int] = None
     element_ids: set[str] = field(default_factory=set)
-    outbound_links: list[LinkEdge] = field(default_factory=list)
     redirect_chain: list[list] = field(default_factory=list)
+    outbound_hrefs: list[str] = field(default_factory=list)
 
 
 def classify_link(href: str, base_host: str) -> str:
@@ -144,9 +144,6 @@ def classify_link(href: str, base_host: str) -> str:
         return "skip"
 
     parsed = urlparse(href)
-
-    if href.startswith("#"):
-        return "skip"
     if parsed.scheme in ("mailto", "tel", "javascript"):
         return "skip"
     if parsed.scheme in ("http", "https"):
@@ -182,10 +179,10 @@ class SiteDirectedGraph:
         self.route_aliases[canonical] = canonical
         return node
 
-    def get_links(self, node: PageNode) -> list[LinkEdge]:
-        return node.outbound_links
+    def get_links(self, node: PageNode) -> list[str]:
+        return node.outbound_hrefs
 
-    def record_edge(self, edge: LinkEdge) -> None:
+    def add_link(self, edge: LinkEdge) -> None:
         self.links.append(edge)
 
     async def traverse_bfs(
@@ -193,85 +190,62 @@ class SiteDirectedGraph:
         root_path: str,
         session: aiohttp.ClientSession,
         base_url: str,
-        semaphore: asyncio.Semaphore,
-        page_soups: dict[str, BeautifulSoup],
         writer: "ResultWriter",
         *,
         base_host: str,
-        on_external_link=None,
+        timeout: int = 10,
+        ext_semaphore: Optional[asyncio.Semaphore] = None,
+        ext_domain_locks: Optional[dict[str, asyncio.Lock]] = None,
+        browser: "Browser | None" = None,
     ) -> int:
-        visited: set[str] = set()
-        queue: asyncio.Queue[str] = asyncio.Queue()
-        seen_internal: set[tuple[str, str]] = set()
-        queue.put_nowait(root_path)
-        visited.add(normalize_internal_path(root_path))
+        """
+        BFS over internal pages, then evaluate all discovered links.
+
+        Phase 1: fetch all reachable internal pages (building the graph).
+        Phase 2: evaluate every outbound href in the graph via ``evaluate_link``.
+
+        Returns the number of pages crawled.
+        """
+        queue: list[str] = [root_path]
         crawled_count = 0
 
-        async def process_page(path: str) -> None:
-            nonlocal crawled_count
-
-            node = await fetch_page(session, path, base_url, semaphore, self, page_soups)
-            if node is None:
-                return
-
-            crawled_count += 1
-            origin = node.final_route
-            soup = page_soups.get(origin)
-            if soup is None:
-                return
-
-            internal_links: list[tuple[str, str]] = []
-
-            for tag in soup.find_all("a", href=True):
-                raw_href = tag["href"]
-                kind = classify_link(raw_href, base_host)
-                if kind == "skip":
-                    continue
-
-                frag = urlparse(raw_href).fragment or ""
-
-                if kind == "internal":
-                    key = (origin, raw_href)
-                    if key in seen_internal:
-                        continue
-                    seen_internal.add(key)
-                    internal_links.append((raw_href, frag))
-
-                    resolved = urljoin(base_url, raw_href)
-                    dest_norm = normalize_internal_path(resolved)
-                    if dest_norm not in visited:
-                        visited.add(dest_norm)
-                        queue.put_nowait(dest_norm)
-                elif kind == "external" and on_external_link:
-                    on_external_link(origin, raw_href)
-
-            if not internal_links:
-                return
-
-            edges = await asyncio.gather(*(
-                evaluate_internal_link(
-                    session,
-                    base_url,
-                    self,
-                    semaphore,
-                    page_soups,
-                    origin,
-                    href,
-                    frag,
-                )
-                for href, frag in internal_links
+        # Phase 1: BFS — fetch all internal pages
+        while queue:
+            batch, queue = queue, []
+            nodes = await asyncio.gather(*(
+                fetch_page(session, path, base_url, self, discover_links=True)
+                for path in batch
             ))
 
-            for edge in edges:
-                node.outbound_links.append(edge)
-                self.record_edge(edge)
-                writer.write_result(edge)
+            for node in nodes:
+                if node is None:
+                    continue
+                crawled_count += 1
+                for href in node.outbound_hrefs:
+                    if classify_link(href, base_host) != "internal":
+                        continue
+                    dest = normalize_internal_path(urljoin(base_url, href))
+                    if not self.has_page(dest):
+                        queue.append(dest)
 
-        while not queue.empty():
-            batch: list[str] = []
-            while not queue.empty():
-                batch.append(queue.get_nowait())
-            await asyncio.gather(*(process_page(path) for path in batch))
+        # Phase 2: evaluate every outbound href in the graph
+        edges = await asyncio.gather(*(
+            evaluate_link(
+                session, base_url, base_host, self, origin, href,
+                timeout=timeout,
+                ext_semaphore=ext_semaphore,
+                ext_domain_locks=ext_domain_locks,
+                browser=browser,
+            )
+            for origin, node in self.pages.items()
+            for href in node.outbound_hrefs
+        ))
+        for edge in edges:
+            if edge is not None:
+                self.links.append(edge)
+
+        for origin in self.pages:
+            writer.mark_page_internal_complete(origin)
 
         return crawled_count
 
@@ -284,95 +258,80 @@ async def fetch_page(
     session: aiohttp.ClientSession,
     href: str,
     base_url: str,
-    semaphore: asyncio.Semaphore,
     graph: SiteDirectedGraph,
-    page_soups: dict[str, BeautifulSoup],
+    *,
+    discover_links: bool = False,
 ) -> Optional[PageNode]:
     """
     Fetch a page, parse its HTML, and add a PageNode to the graph.
 
     Follows redirects manually (up to 10 hops) to capture the redirect chain.
-    Collects element IDs for fragment validation. Caches the parsed soup in
-    page_soups so process_page can reuse it for outbound link discovery.
+    Collects element IDs for fragment validation.
+
+    When *discover_links* is True, extracts raw hrefs from ``<a>`` tags
+    into ``outbound_hrefs``.
 
     Returns the PageNode, or None if the page is unreachable.
-    Does NOT discover outbound links — that's the caller's job.
     """
-
-    norm = normalize_internal_path(urljoin(base_url, href))
-    cached = graph.get_page(norm)
-    if cached is not None:
-        return cached
-
+    if graph.has_page(href):
+        return graph.get_page(href)
     try:
-        async with semaphore:
-            current_url = urljoin(base_url, href)
-            html = None
-            chain: list[list] = []  # [[route, status_code], ...]
-            final_code: Optional[int] = None
+        current_url = urljoin(base_url, href)
+        html = None
+        chain: list[list] = []  # [[route, status_code], ...]
 
-            # TODO: wrap this inside worker pool
+        for _ in range(11):  # max 10 redirects
+            async with session.get(
+                current_url,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                current_url = str(resp.url.raw_path) if base_url.rstrip('/').endswith(resp.url.authority) else resp.url
+                code = resp.status
+                chain.append([current_url, code])
 
-            for _ in range(11):  # max 10 redirects
-                async with session.get(
-                    current_url,
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    code = resp.status
-                    final_code = code
-                    route = normalize_internal_path(current_url)
-                    chain.append([route, code])
+                if 300 <= code < 400:
+                    location = resp.headers.get("Location")
+                    if not location:
+                        break
+                    continue
 
-                    if 300 <= code < 400:
-                        location = resp.headers.get("Location")
-                        if not location:
-                            break
-                        current_url = urljoin(current_url, location)
-                        continue
-
-                    if code == 200:
-                        html = await resp.text()
+                if code == 200:
+                    html = await resp.text()
                     break
 
-            final_route = normalize_internal_path(current_url)
-
-            if html is None:
-                # Page is broken — still register it so we don't re-fetch
-                node = PageNode(
-                    final_route=final_route,
-                    status_code=final_code,
-                    element_ids=set(),
-                    redirect_chain=chain,
-                    outbound_links=[],
-                )
-                graph.add_page(norm, node)
-                return None
-
-            soup = BeautifulSoup(html, "html.parser")
-            element_ids = {tag["id"] for tag in soup.find_all(id=True)}
-
+        if html is None:
             node = PageNode(
-                final_route=final_route,
-                status_code=final_code,
-                element_ids=element_ids,
+                final_route=chain[-1][0],
+                status_code=chain[-1][1],
+                element_ids=set(),
                 redirect_chain=chain,
-                outbound_links=[],
             )
-
-            graph.add_page(norm, node)
-            page_soups[final_route] = soup
+            graph.add_page(href, node)
             return node
+
+        soup = BeautifulSoup(html, "html.parser")
+        node = PageNode(
+            final_route=chain[-1][0],
+            status_code=chain[-1][1],
+            element_ids={tag["id"] for tag in soup.find_all(id=True)},
+            redirect_chain=chain,
+            outbound_hrefs=(
+                [tag["href"] for tag in soup.find_all("a", href=True)]
+                if discover_links else []
+            ),
+        )
+        graph.add_page(href, node)
+        return node
 
     except (aiohttp.ClientError, asyncio.TimeoutError):
         node = PageNode(
-            final_route=norm,
+            final_route=href,
             status_code=None,
             element_ids=set(),
             redirect_chain=[],
-            outbound_links=[],
         )
-        graph.add_page(norm, node)
+        graph.add_page(href, node)
         return None
 
 
@@ -387,34 +346,52 @@ def normalize_internal_path(href: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Internal link evaluation
+# Link evaluation
 # ---------------------------------------------------------------------------
 
-async def evaluate_internal_link(
+async def evaluate_link(
     session: aiohttp.ClientSession,
     base_url: str,
+    base_host: str,
     graph: SiteDirectedGraph,
-    semaphore: asyncio.Semaphore,
-    page_soups: dict[str, BeautifulSoup],
     origin: str,
     href: str,
-    frag: str,
-) -> LinkEdge:
+    *,
+    timeout: int = 10,
+    ext_semaphore: Optional[asyncio.Semaphore] = None,
+    ext_domain_locks: Optional[dict[str, asyncio.Lock]] = None,
+    browser: "Browser | None" = None,
+) -> Optional[LinkEdge]:
     """
-    Evaluate a single internal link. If the destination page hasn't been
-    crawled yet, fetch it on demand so fragment validation is immediate.
+    Evaluate a single link — internal or external.
+
+    Internal links are validated against the graph.
+    External links are checked via HTTP with retries.
+    Skipped links (mailto, tel, etc.) return None.
     """
+    kind = classify_link(href, base_host)
+    if kind == "skip":
+        return None
+    if kind == "external":
+        return await check_external_link(
+            session, origin, href, timeout,
+            ext_semaphore or asyncio.Semaphore(1),
+            ext_domain_locks if ext_domain_locks is not None else {},
+            browser=browser,
+        )
+
+    frag = urlparse(href).fragment or ""
     resolved = urljoin(base_url, href)
     dest_norm = normalize_internal_path(resolved)
 
     # Fetch destination on demand if not yet in graph
     if not graph.has_page(dest_norm):
-        await fetch_page(session, dest_norm, base_url, semaphore, graph, page_soups)
+        await fetch_page(session, dest_norm, base_url, graph)
 
     dest = graph.get_page(dest_norm)
 
     # Page doesn't exist or returned error
-    if dest is None or dest.status_code != 200 or dest.final_route not in page_soups:
+    if dest is None or dest.status_code != 200:
         result = LinkResult(
             status="broken",
             destination=dest_norm,
@@ -472,31 +449,30 @@ async def evaluate_internal_link(
 async def crawl_site(
     session: aiohttp.ClientSession,
     base_url: str,
-    concurrency: int,
     writer: "ResultWriter",
-    on_external_link=None,
+    *,
+    timeout: int = 10,
+    ext_semaphore: Optional[asyncio.Semaphore] = None,
+    ext_domain_locks: Optional[dict[str, asyncio.Lock]] = None,
+    browser: "Browser | None" = None,
 ) -> SiteDirectedGraph:
     """
     Crawl the site breadth-first starting from "/", building a SiteDirectedGraph.
-
-    Internal links are evaluated inline as each page is crawled, streaming
-    results to the writer immediately. External links are handed off via
-    the on_external_link callback for concurrent checking.
+    Evaluates all discovered links (internal and external) after the BFS.
     """
     base_host = urlparse(base_url).hostname
     graph = SiteDirectedGraph()
-    page_soups: dict[str, BeautifulSoup] = {}
 
-    semaphore = asyncio.Semaphore(concurrency)
     crawled_count = await graph.traverse_bfs(
         "/",
         session,
         base_url,
-        semaphore,
-        page_soups,
         writer,
         base_host=base_host or "",
-        on_external_link=on_external_link,
+        timeout=timeout,
+        ext_semaphore=ext_semaphore,
+        ext_domain_locks=ext_domain_locks,
+        browser=browser,
     )
 
     print(f"  Crawled {crawled_count} pages total.", file=sys.stderr)
@@ -817,7 +793,7 @@ class MdStream:
 
 
 class ResultWriter:
-    """Multiplexes results to one or more output streams."""
+    """Buffer results by origin page and flush only when a page is complete."""
 
     _FMT_MAP = {"tree": TreeStream, "csv": CsvStream, "table": MdStream}
     _EXT_MAP = {".md": MdStream, ".csv": CsvStream}
@@ -830,13 +806,71 @@ class ResultWriter:
             self._streams.append(stream_cls(path))
         self._output_paths = output_paths or []
         self._results: list[LinkEdge] = []
+        self._pending_by_origin: dict[str, list[LinkEdge]] = defaultdict(list)
+        self._origin_order: list[str] = []
+        self._known_origins: set[str] = set()
+        self._flushed_origins: set[str] = set()
+        self._internal_complete: set[str] = set()
+        self._external_expected: dict[str, int] = defaultdict(int)
+        self._external_complete: dict[str, int] = defaultdict(int)
+        self._seen_external_pairs: set[tuple[str, str]] = set()
+        self._internal_phase_done = False
+        self._internal_only = False
+
+    def _track_origin(self, origin: str) -> None:
+        if origin not in self._known_origins:
+            self._known_origins.add(origin)
+            self._origin_order.append(origin)
+
+    def note_external_link(self, origin: str, href: str) -> None:
+        self._track_origin(origin)
+        key = (origin, href)
+        if key in self._seen_external_pairs:
+            return
+        self._seen_external_pairs.add(key)
+        self._external_expected[origin] += 1
+
+    def mark_page_internal_complete(self, origin: str) -> None:
+        self._track_origin(origin)
+        self._internal_complete.add(origin)
+        self._flush_ready_pages()
+
+    def complete_internal_phase(self, *, internal_only: bool) -> None:
+        self._internal_phase_done = True
+        self._internal_only = internal_only
+        self._flush_ready_pages()
+
+    def _page_ready(self, origin: str) -> bool:
+        if origin in self._flushed_origins or origin not in self._internal_complete:
+            return False
+        if not self._internal_phase_done:
+            return False
+        if self._internal_only:
+            return True
+        return self._external_complete[origin] >= self._external_expected[origin]
+
+    def _flush_ready_pages(self) -> None:
+        for origin in self._origin_order:
+            if not self._page_ready(origin):
+                continue
+            for edge in self._pending_by_origin.pop(origin, []):
+                for stream in self._streams:
+                    stream.write_result(edge)
+            self._flushed_origins.add(origin)
 
     def write_result(self, edge: LinkEdge):
+        self._track_origin(edge.origin)
         self._results.append(edge)
-        for s in self._streams:
-            s.write_result(edge)
+        self._pending_by_origin[edge.origin].append(edge)
+        self._flush_ready_pages()
+
+    def write_external_result(self, edge: LinkEdge) -> None:
+        self.write_result(edge)
+        self._external_complete[edge.origin] += 1
+        self._flush_ready_pages()
 
     def finish(self):
+        self._flush_ready_pages()
         for s in self._streams:
             s.finish()
 
@@ -889,9 +923,9 @@ async def run_crawl(
     Run the full crawl and link-checking pipeline.
 
     Owns the HTTP session and optional headless browser lifecycle.
-    Internal links are evaluated inline during the crawl, streaming results
-    immediately. External links are checked concurrently after discovery and
-    written once their tasks complete.
+    First crawl the internal site and evaluate internal links. Then check the
+    discovered external links and only flush a page once its required child
+    results are complete.
     """
     pw_context = None
     browser = None
@@ -912,53 +946,16 @@ async def run_crawl(
             headers={"User-Agent": "docs-link-checker/1.0"},
             max_field_size=16384,
         ) as session:
-            ext_semaphore = asyncio.Semaphore(concurrency)
-            ext_domain_locks: dict[str, asyncio.Lock] = {}
-            ext_futures: dict[str, asyncio.Task] = {}
-            ext_href_origins: dict[str, list[str]] = defaultdict(list)
-
-            def on_external_link(origin: str, href: str):
-                ext_href_origins[href].append(origin)
-                if href not in ext_futures and not internal_only:
-                    ext_futures[href] = asyncio.ensure_future(
-                        check_external_link(
-                            session, origin, href,
-                            timeout, ext_semaphore, ext_domain_locks,
-                            browser=browser,
-                        )
-                    )
-
-            seen_external: set[tuple[str, str]] = set()
-
             print("Crawling site for links...", file=sys.stderr)
             graph = await crawl_site(
-                session, base_url, concurrency, writer,
-                on_external_link=on_external_link,
+                session, base_url, writer,
+                timeout=timeout,
+                ext_semaphore=asyncio.Semaphore(concurrency),
+                ext_domain_locks={},
+                browser=browser,
             )
 
-            if not internal_only and ext_futures:
-                remaining = sum(1 for f in ext_futures.values() if not f.done())
-                if remaining:
-                    print(
-                        f"Waiting for {remaining} of {len(ext_futures)} "
-                        f"external URL checks to finish...",
-                        file=sys.stderr,
-                    )
-
-                templates = await asyncio.gather(*ext_futures.values())
-                for template in templates:
-                    for origin in ext_href_origins[template.href]:
-                        key = (origin, template.href)
-                        if key in seen_external:
-                            continue
-                        seen_external.add(key)
-                        edge = LinkEdge(
-                            origin=origin,
-                            href=template.href,
-                            fragment=template.fragment,
-                            result=template.result,
-                        )
-                        writer.write_result(edge)
+            writer.complete_internal_phase(internal_only=internal_only)
 
         has_broken = writer.finish()
         if has_broken:
