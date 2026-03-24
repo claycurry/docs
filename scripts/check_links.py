@@ -109,96 +109,171 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 
-class PageNode:
-    """A node in the link graph: one **crawled** page."""
-    final_route: str                 # normalized path (no fragments) after following all redirects
-    status_code: int               # http
-    element_ids: set[str]          # all id="" attribute values in the HTML; used for #fragment validation
-    outbound_links: list[str]      # raw href strings (fragment included) found on this page
-
-    def __init__(self, final_route, status_code = None, element_ids = None, outbound_links = None):
-        self.final_route = final_route
-        self.status_code = status_code
-        self.element_ids = element_ids
-        self.outbound_links = outbound_links
-
-    def hydrate_page(self):
-        node = fetch_page()
-
-
-    def get_status_code(self):
-        if self.status_code is None:
-            self.hydrate_page() 
-
-
-    def get_neighbors(self):
-        if self.outbound_links is not None:
-            return self.outbound_links
-
-
+@dataclass
 class LinkResult:
-    """The directed edge represeting the outcome of checking a single link."""
-    origin: PageNode         # normalized route of the page where the href was found
-    destination: PageNode         # final_route of the terminal page the link resolves to
-    href: str                # raw href attribute value from the <a>, including #fragment portion
-    
-    redirect_chain: list = field(default_factory=list)  # list of [route, status_code] pairs per hop
-    resolution_message: str = ""  # human-readable fix suggestion; "" when healthy
+    """Outcome of validating a single link target."""
+    status: str
+    destination: str
+    fragment: str = ""
+    redirect_chain: list[list] = field(default_factory=list)
+    resolution_steps: str = ""
 
-    def get_fragment(self):
-        href_fragment = urlparse(self.href).fragment
-        dest_fragments = self.destination.element_ids
-        return href_fragment if href_fragment in dest_fragments else ""
 
-    def classify_link(href: str, base_host: str) -> str:
-        """Classify a link as 'internal', 'external', or 'skip'."""
-        if not href:
-            return "skip"
-        parsed = urlparse(href)
-        if parsed.scheme in ("http", "https"):
-            if parsed.hostname == base_host:
-                return "internal"
-            else:
-                return "external"
-        else:
-            return "skip"
-        
+@dataclass
+class LinkEdge:
+    """A directed link found on a crawled page."""
+    origin: str
+    href: str
+    fragment: str
+    result: LinkResult
+
+
+@dataclass
+class PageNode:
+    """A node in the link graph: one crawled page."""
+    final_route: str
+    status_code: Optional[int] = None
+    element_ids: set[str] = field(default_factory=set)
+    outbound_links: list[LinkEdge] = field(default_factory=list)
+    redirect_chain: list[list] = field(default_factory=list)
+
+
+def classify_link(href: str, base_host: str) -> str:
+    """Classify a link as internal, external, or skipped."""
+    if not href:
+        return "skip"
+
+    parsed = urlparse(href)
+
+    if href.startswith("#"):
+        return "skip"
+    if parsed.scheme in ("mailto", "tel", "javascript"):
+        return "skip"
+    if parsed.scheme in ("http", "https"):
+        return "internal" if parsed.hostname == base_host else "external"
+    if parsed.scheme:
+        return "skip"
+    return "internal"
+
 
 class SiteDirectedGraph:
     """Graph of pages and links built incrementally during the crawl."""
 
     def __init__(self):
-        self.pages: dict[str, PageNode] = {}  # for evaluating to a PageNode
-        self.links: set[LinkResult] = {} # 
+        self.pages: dict[str, PageNode] = {}
+        self.links: list[LinkEdge] = []
+        self.route_aliases: dict[str, str] = {}
 
     def has_page(self, route: str) -> bool:
-        return route in self.pages
+        norm = normalize_internal_path(route)
+        canonical = self.route_aliases.get(norm, norm)
+        return canonical in self.pages
 
     def get_page(self, route: str) -> Optional[PageNode]:
-        return self.pages.get(route)
-    
-    def get_links(self, node: PageNode):
-        if (PageNode.outbound_links):
-            return PageNode.outbound_links
-        
-    def traverse_bfs(
-            self, 
-            root_url: str,
-            base_url: str, # decides the children PageNodes to be followed 
+        norm = normalize_internal_path(route)
+        canonical = self.route_aliases.get(norm, norm)
+        return self.pages.get(canonical)
 
-            ):
+    def add_page(self, requested_route: str, node: PageNode) -> PageNode:
+        requested_norm = normalize_internal_path(requested_route)
+        canonical = node.final_route
+        self.pages[canonical] = node
+        self.route_aliases[requested_norm] = canonical
+        self.route_aliases[canonical] = canonical
+        return node
 
-        if root_url not in self.pages:
-            self.pages[root_url] = PageNode(root_url)
+    def get_links(self, node: PageNode) -> list[LinkEdge]:
+        return node.outbound_links
 
-        visited = []
-        to_visit = [root_url]
+    def record_edge(self, edge: LinkEdge) -> None:
+        self.links.append(edge)
 
-        while to_visit.count > 0:
-            page = to_visit.pop()
-            if page in visited:
-                continue
-            visited.insert(page)
+    async def traverse_bfs(
+        self,
+        root_path: str,
+        session: aiohttp.ClientSession,
+        base_url: str,
+        semaphore: asyncio.Semaphore,
+        page_soups: dict[str, BeautifulSoup],
+        writer: "ResultWriter",
+        *,
+        base_host: str,
+        on_external_link=None,
+    ) -> int:
+        visited: set[str] = set()
+        queue: asyncio.Queue[str] = asyncio.Queue()
+        seen_internal: set[tuple[str, str]] = set()
+        queue.put_nowait(root_path)
+        visited.add(normalize_internal_path(root_path))
+        crawled_count = 0
+
+        async def process_page(path: str) -> None:
+            nonlocal crawled_count
+
+            node = await fetch_page(session, path, base_url, semaphore, self, page_soups)
+            if node is None:
+                return
+
+            crawled_count += 1
+            origin = node.final_route
+            soup = page_soups.get(origin)
+            if soup is None:
+                return
+
+            internal_links: list[tuple[str, str]] = []
+
+            for tag in soup.find_all("a", href=True):
+                raw_href = tag["href"]
+                kind = classify_link(raw_href, base_host)
+                if kind == "skip":
+                    continue
+
+                frag = urlparse(raw_href).fragment or ""
+
+                if kind == "internal":
+                    key = (origin, raw_href)
+                    if key in seen_internal:
+                        continue
+                    seen_internal.add(key)
+                    internal_links.append((raw_href, frag))
+
+                    resolved = urljoin(base_url, raw_href)
+                    dest_norm = normalize_internal_path(resolved)
+                    if dest_norm not in visited:
+                        visited.add(dest_norm)
+                        queue.put_nowait(dest_norm)
+                elif kind == "external" and on_external_link:
+                    on_external_link(origin, raw_href)
+
+            if not internal_links:
+                return
+
+            edges = await asyncio.gather(*(
+                evaluate_internal_link(
+                    session,
+                    base_url,
+                    self,
+                    semaphore,
+                    page_soups,
+                    origin,
+                    href,
+                    frag,
+                )
+                for href, frag in internal_links
+            ))
+
+            for edge in edges:
+                node.outbound_links.append(edge)
+                self.record_edge(edge)
+                writer.write_result(edge)
+
+        while not queue.empty():
+            batch: list[str] = []
+            while not queue.empty():
+                batch.append(queue.get_nowait())
+            await asyncio.gather(*(process_page(path) for path in batch))
+
+        return crawled_count
 
 
 # ---------------------------------------------------------------------------
@@ -224,14 +299,19 @@ async def fetch_page(
     Does NOT discover outbound links — that's the caller's job.
     """
 
-    # Already fetched (e.g. on-demand for fragment check)
+    norm = normalize_internal_path(urljoin(base_url, href))
+    cached = graph.get_page(norm)
+    if cached is not None:
+        return cached
+
     try:
         async with semaphore:
             current_url = urljoin(base_url, href)
             html = None
             chain: list[list] = []  # [[route, status_code], ...]
+            final_code: Optional[int] = None
 
-            # TODO: wrap this inside threadpool
+            # TODO: wrap this inside worker pool
 
             for _ in range(11):  # max 10 redirects
                 async with session.get(
@@ -240,6 +320,7 @@ async def fetch_page(
                     timeout=aiohttp.ClientTimeout(total=10),
                 ) as resp:
                     code = resp.status
+                    final_code = code
                     route = normalize_internal_path(current_url)
                     chain.append([route, code])
 
@@ -259,44 +340,39 @@ async def fetch_page(
             if html is None:
                 # Page is broken — still register it so we don't re-fetch
                 node = PageNode(
-                    final_route=final_route, 
-                    element_ids=set(), 
-                    redirect_chain=chain, 
-                    outbound_links=[]
+                    final_route=final_route,
+                    status_code=final_code,
+                    element_ids=set(),
+                    redirect_chain=chain,
+                    outbound_links=[],
                 )
-                graph.add_page(node)
-                
-                
-                # Also register under the original norm if it differs (redirect)
-                if norm != final_route:
-                    graph.pages[norm] = node
+                graph.add_page(norm, node)
                 return None
 
             soup = BeautifulSoup(html, "html.parser")
             element_ids = {tag["id"] for tag in soup.find_all(id=True)}
 
             node = PageNode(
-                final_route=final_route, 
-                element_ids=element_ids, 
-                redirect_chain=chain,                 
-                outbound_links=None
+                final_route=final_route,
+                status_code=final_code,
+                element_ids=element_ids,
+                redirect_chain=chain,
+                outbound_links=[],
             )
 
-
-            graph.add_page(node)
-            if norm != final_route:
-                graph.pages[norm] = node
+            graph.add_page(norm, node)
             page_soups[final_route] = soup
             return node
 
     except (aiohttp.ClientError, asyncio.TimeoutError):
         node = PageNode(
-            final_route=norm, 
-            element_ids=set(), 
-            redirect_chain=[], 
-            outbound_links=[]
+            final_route=norm,
+            status_code=None,
+            element_ids=set(),
+            redirect_chain=[],
+            outbound_links=[],
         )
-        graph.add_page(node)
+        graph.add_page(norm, node)
         return None
 
 
@@ -333,12 +409,12 @@ async def evaluate_internal_link(
 
     # Fetch destination on demand if not yet in graph
     if not graph.has_page(dest_norm):
-        await fetch_page(session, base_url, dest_norm, semaphore, graph, page_soups)
+        await fetch_page(session, dest_norm, base_url, semaphore, graph, page_soups)
 
     dest = graph.get_page(dest_norm)
 
     # Page doesn't exist or returned error
-    if dest is None or (dest.element_ids == set() and dest_norm not in page_soups):
+    if dest is None or dest.status_code != 200 or dest.final_route not in page_soups:
         result = LinkResult(
             status="broken",
             destination=dest_norm,
@@ -399,7 +475,6 @@ async def crawl_site(
     concurrency: int,
     writer: "ResultWriter",
     on_external_link=None,
-    external_only: bool = False,
 ) -> SiteDirectedGraph:
     """
     Crawl the site breadth-first starting from "/", building a SiteDirectedGraph.
@@ -412,84 +487,17 @@ async def crawl_site(
     graph = SiteDirectedGraph()
     page_soups: dict[str, BeautifulSoup] = {}
 
-    visited: set[str] = set()
-    queue: asyncio.Queue[str] = asyncio.Queue()
-    queue.put_nowait("/")
-    visited.add("/")
-
     semaphore = asyncio.Semaphore(concurrency)
-    crawled_count = 0
-    seen_internal: set[tuple[str, str]] = set()
-
-    async def process_page(path: str):
-        nonlocal crawled_count
-
-        norm = normalize_internal_path(urljoin(base_url, path))
-
-        # Fetch page (may have been fetched on demand already)
-        node = await fetch_page(session, base_url, path, semaphore, graph, page_soups)
-        if node is None:
-            return
-
-        crawled_count += 1
-        effective_origin = node.final_route
-
-        # Get the cached soup for outbound link discovery
-        soup = page_soups.get(effective_origin)
-        if soup is None:
-            return
-
-        # Collect internal links to evaluate in parallel
-        internal_links: list[tuple[str, str]] = []  # (raw_href, frag)
-        for tag in soup.find_all("a", href=True):
-            if writer.limit_reached:
-                break
-
-            raw_href = tag["href"]
-            kind = classify_link(raw_href, base_host)
-            if kind == "skip":
-                continue
-
-            frag = urlparse(raw_href).fragment or ""
-
-            if kind == "internal" and not external_only:
-                key = (effective_origin, raw_href)
-                if key in seen_internal:
-                    continue
-                seen_internal.add(key)
-                internal_links.append((raw_href, frag))
-
-                # Enqueue destination for BFS if not yet visited
-                resolved = urljoin(base_url, raw_href)
-                dest_norm = normalize_internal_path(resolved)
-                if dest_norm not in visited:
-                    visited.add(dest_norm)
-                    queue.put_nowait(dest_norm)
-
-            elif kind == "external" and on_external_link:
-                on_external_link(effective_origin, raw_href)
-
-        # Evaluate all internal links from this page in parallel
-        if internal_links:
-            edges = await asyncio.gather(*(
-                evaluate_internal_link(
-                    session, base_url, graph, semaphore, page_soups,
-                    effective_origin, href, frag,
-                )
-                for href, frag in internal_links
-            ))
-            for edge in edges:
-                node.outbound_links.append(edge)
-                writer.write_result(edge)
-
-    # BFS: process pages in waves
-    while not queue.empty():
-        if writer.limit_reached:
-            break
-        batch = []
-        while not queue.empty():
-            batch.append(queue.get_nowait())
-        await asyncio.gather(*(process_page(p) for p in batch))
+    crawled_count = await graph.traverse_bfs(
+        "/",
+        session,
+        base_url,
+        semaphore,
+        page_soups,
+        writer,
+        base_host=base_host or "",
+        on_external_link=on_external_link,
+    )
 
     print(f"  Crawled {crawled_count} pages total.", file=sys.stderr)
     return graph
@@ -662,6 +670,33 @@ async def _do_browser_check(
 REPORT_HEADERS = ["status", "origin", "href", "fragment", "code", "redirects", "destination", "resolution steps"]
 
 
+def format_redirect_chain(chain: list) -> str:
+    """Format a redirect chain as '(route, code) -> (route, code) -> ...'."""
+    if not chain:
+        return "-"
+    return " -> ".join("({}, {})".format(route, code) for route, code in chain)
+
+
+def edge_to_row(edge: LinkEdge) -> list[str]:
+    """Convert a LinkEdge to a list of cell strings for tabular output."""
+    r = edge.result
+    dest_display = r.destination
+    if r.fragment:
+        dest_display += "#" + r.fragment
+    code = str(r.redirect_chain[-1][1]) if r.redirect_chain else "-"
+    redirects = format_redirect_chain(r.redirect_chain) if len(r.redirect_chain) > 1 else "-"
+    return [
+        r.status,
+        edge.origin,
+        edge.href,
+        edge.fragment or "-",
+        code,
+        redirects,
+        dest_display,
+        r.resolution_steps or "-",
+    ]
+
+
 class ResultStream(Protocol):
     """Common interface for all output streams."""
     def write_result(self, edge: LinkEdge) -> None: ...
@@ -730,38 +765,7 @@ class TreeStream:
             )
 
 
-class _TabularMixin:
-    """Shared formatting logic for CSV and Markdown table streams."""
-
-    @staticmethod
-    def _format_redirect_chain(chain: list) -> str:
-        """Format a redirect chain as '(route, code) -> (route, code) -> ...'."""
-        if not chain:
-            return "-"
-        return " -> ".join("({}, {})".format(route, code) for route, code in chain)
-
-    @staticmethod
-    def _edge_to_row(edge: LinkEdge) -> list[str]:
-        """Convert a LinkEdge to a list of cell strings for tabular output."""
-        r = edge.result
-        dest_display = r.destination
-        if r.fragment:
-            dest_display += "#" + r.fragment
-        code = str(r.redirect_chain[-1][1]) if r.redirect_chain else "-"
-        redirects = _TabularMixin._format_redirect_chain(r.redirect_chain) if len(r.redirect_chain) > 1 else "-"
-        return [
-            r.status,
-            edge.origin,
-            edge.href,
-            edge.fragment or "-",
-            code,
-            redirects,
-            dest_display,
-            r.resolution_steps or "-",
-        ]
-
-
-class CsvStream(_TabularMixin):
+class CsvStream:
     """Streams CSV rows incrementally, flushing after each write."""
 
     def __init__(self, path: Optional[str] = None):
@@ -776,7 +780,7 @@ class CsvStream(_TabularMixin):
         self._file.flush()
 
     def write_result(self, edge: LinkEdge):
-        row = [cell.replace("\n", "\\n").replace("\r", "") for cell in self._edge_to_row(edge)]
+        row = [cell.replace("\n", "\\n").replace("\r", "") for cell in edge_to_row(edge)]
         self._writer.writerow(row)
         self._file.flush()
 
@@ -785,7 +789,7 @@ class CsvStream(_TabularMixin):
             self._file.close()
 
 
-class MdStream(_TabularMixin):
+class MdStream:
     """Streams markdown table rows incrementally, flushing after each write."""
 
     def __init__(self, path: Optional[str] = None):
@@ -805,7 +809,7 @@ class MdStream(_TabularMixin):
             print(self._fmt_row(REPORT_HEADERS), file=self._file, flush=True)
             print(self._fmt_row(["---"] * len(REPORT_HEADERS)), file=self._file, flush=True)
             self._wrote_header = True
-        print(self._fmt_row(self._edge_to_row(edge)), file=self._file, flush=True)
+        print(self._fmt_row(edge_to_row(edge)), file=self._file, flush=True)
 
     def finish(self):
         if self._owns_file:
@@ -815,18 +819,19 @@ class MdStream(_TabularMixin):
 class ResultWriter:
     """Multiplexes results to one or more output streams."""
 
-    def __init__(self, streams: list[ResultStream], limit: int = 0):
-        self._streams = streams
-        self._results: list[LinkEdge] = []
-        self._limit = limit
+    _FMT_MAP = {"tree": TreeStream, "csv": CsvStream, "table": MdStream}
+    _EXT_MAP = {".md": MdStream, ".csv": CsvStream}
 
-    @property
-    def limit_reached(self) -> bool:
-        return self._limit > 0 and len(self._results) >= self._limit
+    def __init__(self, fmt: str = "tree", output_paths: Optional[list[str]] = None):
+        self._streams: list[ResultStream] = [self._FMT_MAP[fmt]()]
+        for path in (output_paths or []):
+            ext = os.path.splitext(path)[1]
+            stream_cls = self._EXT_MAP.get(ext, CsvStream)
+            self._streams.append(stream_cls(path))
+        self._output_paths = output_paths or []
+        self._results: list[LinkEdge] = []
 
     def write_result(self, edge: LinkEdge):
-        if self.limit_reached:
-            return
         self._results.append(edge)
         for s in self._streams:
             s.write_result(edge)
@@ -834,6 +839,33 @@ class ResultWriter:
     def finish(self):
         for s in self._streams:
             s.finish()
+
+        for path in self._output_paths:
+            print(f"Results written to {path}", file=sys.stderr)
+
+        counts = {"ok": 0, "missing_fragment": 0, "redirect": 0, "broken": 0}
+        for e in self._results:
+            s = e.result.status
+            counts[s] = counts.get(s, 0) + 1
+
+        sw = max(len(s) for s in counts)
+        cw = max(len("{:,}".format(v)) for v in counts.values())
+        sw = max(sw, len("Status"))
+        cw = max(cw, len("Count"))
+
+        h = "\u2500"
+        sbar = h * (sw + 2)
+        cbar = h * (cw + 2)
+
+        print("", file=sys.stderr)
+        print("  \u250c" + sbar + "\u252c" + cbar + "\u2510", file=sys.stderr)
+        print("  \u2502 " + "Status".center(sw) + " \u2502 " + "Count".center(cw) + " \u2502", file=sys.stderr)
+        for status, count in counts.items():
+            print("  \u251c" + sbar + "\u253c" + cbar + "\u2524", file=sys.stderr)
+            print("  \u2502 " + status.ljust(sw) + " \u2502 " + "{:,}".format(count).ljust(cw) + " \u2502", file=sys.stderr)
+        print("  \u2514" + sbar + "\u2534" + cbar + "\u2518", file=sys.stderr)
+
+        return counts.get("broken", 0) > 0
 
     @property
     def results(self) -> list[LinkEdge]:
@@ -845,89 +877,99 @@ class ResultWriter:
 # ---------------------------------------------------------------------------
 
 async def run_crawl(
-    session: aiohttp.ClientSession,
     base_url: str,
     writer: ResultWriter,
     *,
     concurrency: int,
     timeout: int,
     internal_only: bool,
-    external_only: bool,
-    browser=None,
+    use_browser: bool = False,
 ) -> SiteDirectedGraph:
     """
     Run the full crawl and link-checking pipeline.
 
+    Owns the HTTP session and optional headless browser lifecycle.
     Internal links are evaluated inline during the crawl, streaming results
-    immediately. External links are checked concurrently and drained as they
-    complete.
+    immediately. External links are checked concurrently after discovery and
+    written once their tasks complete.
     """
-    ext_semaphore = asyncio.Semaphore(concurrency)
-    ext_domain_locks: dict[str, asyncio.Lock] = {}
-    ext_futures: dict[str, asyncio.Task] = {}
-    ext_href_origins: dict[str, list[str]] = defaultdict(list)
+    pw_context = None
+    browser = None
 
-    def on_external_link(origin: str, href: str):
-        ext_href_origins[href].append(origin)
-        if href not in ext_futures and not internal_only:
-            ext_futures[href] = asyncio.ensure_future(
-                check_external_link(
-                    session, origin, href,
-                    timeout, ext_semaphore, ext_domain_locks,
-                    browser=browser,
-                )
-            )
-
-    seen_external: set[tuple[str, str]] = set()
-    crawl_done = asyncio.Event()
-
-    async def drain_external_results():
-        drained: set[str] = set()
-        while True:
-            for href, task in list(ext_futures.items()):
-                if href in drained or not task.done():
-                    continue
-                drained.add(href)
-                template = task.result()
-                for origin in ext_href_origins[template.href]:
-                    key = (origin, template.href)
-                    if key in seen_external:
-                        continue
-                    seen_external.add(key)
-                    edge = LinkEdge(
-                        origin=origin,
-                        href=template.href,
-                        fragment=template.fragment,
-                        result=template.result,
-                    )
-                    writer.write_result(edge)
-            if crawl_done.is_set() and len(drained) == len(ext_futures):
-                break
-            await asyncio.sleep(0.5)
-
-    drainer = asyncio.ensure_future(drain_external_results())
-
-    print("Crawling site for links...", file=sys.stderr)
-    graph = await crawl_site(
-        session, base_url, concurrency, writer,
-        on_external_link=on_external_link,
-        external_only=external_only,
-    )
-    crawl_done.set()
-
-    if not internal_only and ext_futures:
-        remaining = sum(1 for f in ext_futures.values() if not f.done())
-        if remaining:
+    try:
+        if use_browser:
+            pw_context = await async_playwright().start()
+            browser = await pw_context.chromium.launch(headless=True)
+            print("Headless browser ready for Cloudflare fallback.", file=sys.stderr)
+        elif not internal_only and not HAS_PLAYWRIGHT:
             print(
-                f"Waiting for {remaining} of {len(ext_futures)} "
-                f"external URL checks to finish...",
+                "Warning: playwright not installed — 403 fallback disabled. "
+                "Install with: pip install playwright && playwright install chromium",
                 file=sys.stderr,
             )
-        await drainer
-    else:
-        drainer.cancel()
 
-    return graph
+        async with aiohttp.ClientSession(
+            headers={"User-Agent": "docs-link-checker/1.0"},
+            max_field_size=16384,
+        ) as session:
+            ext_semaphore = asyncio.Semaphore(concurrency)
+            ext_domain_locks: dict[str, asyncio.Lock] = {}
+            ext_futures: dict[str, asyncio.Task] = {}
+            ext_href_origins: dict[str, list[str]] = defaultdict(list)
+
+            def on_external_link(origin: str, href: str):
+                ext_href_origins[href].append(origin)
+                if href not in ext_futures and not internal_only:
+                    ext_futures[href] = asyncio.ensure_future(
+                        check_external_link(
+                            session, origin, href,
+                            timeout, ext_semaphore, ext_domain_locks,
+                            browser=browser,
+                        )
+                    )
+
+            seen_external: set[tuple[str, str]] = set()
+
+            print("Crawling site for links...", file=sys.stderr)
+            graph = await crawl_site(
+                session, base_url, concurrency, writer,
+                on_external_link=on_external_link,
+            )
+
+            if not internal_only and ext_futures:
+                remaining = sum(1 for f in ext_futures.values() if not f.done())
+                if remaining:
+                    print(
+                        f"Waiting for {remaining} of {len(ext_futures)} "
+                        f"external URL checks to finish...",
+                        file=sys.stderr,
+                    )
+
+                templates = await asyncio.gather(*ext_futures.values())
+                for template in templates:
+                    for origin in ext_href_origins[template.href]:
+                        key = (origin, template.href)
+                        if key in seen_external:
+                            continue
+                        seen_external.add(key)
+                        edge = LinkEdge(
+                            origin=origin,
+                            href=template.href,
+                            fragment=template.fragment,
+                            result=template.result,
+                        )
+                        writer.write_result(edge)
+
+        has_broken = writer.finish()
+        if has_broken:
+            sys.exit(1)
+        return graph
+
+    finally:
+        if browser:
+            await browser.close()
+        if pw_context:
+            await pw_context.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -997,7 +1039,6 @@ examples:
     server_group.add_argument("--dir", default=".", help="Docs directory for the auto-started server.")
 
     scope_group = parser.add_argument_group("scope")
-    scope_group.add_argument("--external-only", action="store_true", help="Only report external link results.")
     scope_group.add_argument("--internal-only", action="store_true", help="Only report internal link results.")
 
     perf_group = parser.add_argument_group("performance")
@@ -1009,103 +1050,38 @@ examples:
                         help="Output format for stdout (default: tree).")
     parser.add_argument("-o", "--output", action="append", default=[],
                         help="Write results to file (.csv or .md). Can be repeated.")
-    parser.add_argument("--limit", type=int, default=30000,
-                        help="Max link results to emit (default: 30000, 0=unlimited).")
 
     return parser
+
+
+async def resolve_base_url(args) -> tuple[str, Optional[subprocess.Popen]]:
+    """Return (base_url, server_proc). Starts a server if --url was not given."""
+    if args.url:
+        return args.url.rstrip("/"), None
+    base_url = f"http://localhost:{args.port}"
+    proc = start_server(args.port, os.path.abspath(args.dir))
+    await wait_for_server(base_url)
+    return base_url, proc
 
 
 async def main():
     args = build_parser().parse_args()
 
-    streams: list[ResultStream] = []
-
-    # stdout stream based on --format
-    fmt_map = {"tree": TreeStream, "csv": CsvStream, "table": MdStream}
-    streams.append(fmt_map[args.fmt]())
-
-    # file streams from -o (format inferred from extension)
-    for path in args.output:
-        if path.endswith(".md"):
-            streams.append(MdStream(path))
-        else:
-            streams.append(CsvStream(path))
-
-    writer = ResultWriter(streams, limit=args.limit)
-
-    server_proc = None
-    if args.url:
-        base_url = args.url.rstrip("/")
-    else:
-        base_url = f"http://localhost:{args.port}"
-        server_proc = start_server(args.port, os.path.abspath(args.dir))
-        await wait_for_server(base_url)
-
-    use_browser = HAS_PLAYWRIGHT and not args.no_browser and not args.internal_only
-    pw_context = None
-    browser = None
+    # 1. Server
+    base_url, server_proc = await resolve_base_url(args)
 
     try:
-        if use_browser:
-            pw_context = await async_playwright().start()
-            browser = await pw_context.chromium.launch(headless=True)
-            print("Headless browser ready for Cloudflare fallback.", file=sys.stderr)
-        elif not args.no_browser and not args.internal_only and not HAS_PLAYWRIGHT:
-            print(
-                "Warning: playwright not installed — 403 fallback disabled. "
-                "Install with: pip install playwright && playwright install chromium",
-                file=sys.stderr,
-            )
-
-        async with aiohttp.ClientSession(
-            headers={"User-Agent": "docs-link-checker/1.0"},
-            max_field_size=16384,
-        ) as session:
-            graph = await run_crawl(
-                session, base_url, writer,
-                concurrency=args.concurrency,
-                timeout=args.timeout,
-                internal_only=args.internal_only,
-                external_only=args.external_only,
-                browser=browser,
-            )
-
-        writer.finish()
-
-        for path in args.output:
-            print(f"Results written to {path}", file=sys.stderr)
-
-        counts = {"ok": 0, "missing_fragment": 0, "redirect": 0, "broken": 0}
-        for e in writer.results:
-            s = e.result.status
-            counts[s] = counts.get(s, 0) + 1
-
-        # Print summary table
-        sw = max(len(s) for s in counts)
-        cw = max(len("{:,}".format(v)) for v in counts.values())
-        sw = max(sw, len("Status"))
-        cw = max(cw, len("Count"))
-
-        h = "\u2500"  # ─
-        sbar = h * (sw + 2)
-        cbar = h * (cw + 2)
-
-        print("", file=sys.stderr)
-        print("  \u250c" + sbar + "\u252c" + cbar + "\u2510", file=sys.stderr)
-        print("  \u2502 " + "Status".center(sw) + " \u2502 " + "Count".center(cw) + " \u2502", file=sys.stderr)
-        for status, count in counts.items():
-            print("  \u251c" + sbar + "\u253c" + cbar + "\u2524", file=sys.stderr)
-            print("  \u2502 " + status.ljust(sw) + " \u2502 " + "{:,}".format(count).ljust(cw) + " \u2502", file=sys.stderr)
-        print("  \u2514" + sbar + "\u2534" + cbar + "\u2518", file=sys.stderr)
-
-        if counts.get("broken", 0) > 0:
-            sys.exit(1)
-
+        # 2. Crawl
+        use_browser = HAS_PLAYWRIGHT and not args.no_browser and not args.internal_only
+        await run_crawl(
+            base_url,
+            ResultWriter(fmt=args.fmt, output_paths=args.output),
+            concurrency=args.concurrency,
+            timeout=args.timeout,
+            internal_only=args.internal_only,
+            use_browser=use_browser,
+        )
     finally:
-        if browser:
-            await browser.close()
-        if pw_context:
-            await pw_context.stop()
         if server_proc:
             try:
                 os.killpg(os.getpgid(server_proc.pid), signal.SIGTERM)
