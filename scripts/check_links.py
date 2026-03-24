@@ -1,80 +1,29 @@
 #!/usr/bin/env python3
 """
-check_links.py — validate links across Mintlify docs site.
+check_links.py — validate links across a Mintlify docs site.
 
-The script will spawn local Mintlify server, then executes a BFS traversal 
-to follow to index links, check their status, and monitor for changes.
-Internal links are verified by actually fetching them from the server.
-External links are checked via HTTP HEAD/GET with manual redirect tracking.
+Spawns a local Mintlify dev server (or connects to an existing one), then
+BFS-crawls all internal pages. After the crawl, every outbound href is
+evaluated: internal links are validated against the page graph (status,
+redirects, fragment IDs); external links are checked via HTTP with retries
+and optional headless-browser fallback for Cloudflare 403s.
 
-Results are printed in tree format to stdout by default. The ``--format``
-flag controls what goes to stdout (tree, csv, or table). The ``-o`` flag
-independently writes results to one or more files, with the format inferred
-from the file extension (``.csv`` or ``.md``).
+Results are written as CSV to stdout by default. Use ``--format table`` for
+a markdown table. The ``-o`` flag independently writes results to files,
+with the format inferred from the extension (``.csv`` or ``.md``).
 
-```
-changelog.mdx
-⎿  /x-api/posts/sample-stream
-
-enterprise/customer-directory.mdx
-⎿  /resources/enterprise/forms/enterprise-api-interest
-
-fundamentals/authentication/guides/v2-authentication-mapping.mdx
-⎿  /x-api/posts/user-posts-timeline-by-user-id
-⎿  /x-api/posts/user-mention-timeline-by-user-id
-⎿  /x-api/lists/unpin-a-list
-
-Found 119 broken links in 76 files - links where the href does not directly resolve to page.
-Found 1,244 broken fragments detected — links where the #fragment target ID doesn't exist on the destination page.
-```
-
-Notice, all internal URLs are truncated to print the routes.
-
-Also, if an output file is specified, the output format is inferred as CSV or MD based
-on the extension. It will produce a table with the following columns.
-
-```
-status | origin | href | fragment | code | redirects | destination | resolution steps
-```
-
-A destination includes the URL fragment to indicate the fragment actually exists on the page.
-
-```
-ok,/x-api/spaces/introduction,/x-api/fundamentals/data-dictionary#user,user,200,0,/x-api/fundamentals/data-dictionary#user,-
-```
-
-When a URL fragment does not exist on the page, we would see
-
-```
-missing_fragment,/x-api/spaces/introduction,/x-api/fundamentals/data-dictionary#user,user,200,0,/x-api/fundamentals/data-dictionary,-
-```
-
+Columns: status | origin | href | fragment | code | redirects | destination | resolution steps
 
 Prerequisites:
     pip install aiohttp beautifulsoup4
     npx @mintlify/cli@latest   (installed on-demand if auto-starting server)
 
 Usage examples:
-    # Auto-start server on port 3100, crawl everything
-    python3 scripts/check_links.py
-
-    # Point at an already-running server
-    python3 scripts/check_links.py --url http://localhost:3000
-
-    # Only check internal links (skip slow external HTTP checks)
-    python3 scripts/check_links.py --url http://localhost:3000 --internal-only
-
-    # Export broken-link report as CSV to stdout
-    python3 scripts/check_links.py --format csv > report.csv
-
-    # MD table to stdout
-    python3 scripts/check_links.py --format table
-
-    # Tree to stdout + CSV and MD to files simultaneously
-    python3 scripts/check_links.py -o report.csv -o report.md
-
-    # CSV to stdout + MD to file
-    python3 scripts/check_links.py --format csv -o report.md
+    python3 scripts/check_links.py                          # auto-start server, check everything
+    python3 scripts/check_links.py --url http://localhost:3000  # use existing server
+    python3 scripts/check_links.py --internal-only           # skip external URL checks
+    python3 scripts/check_links.py --format table            # markdown table to stdout
+    python3 scripts/check_links.py -o report.csv -o report.md  # CSV and MD to files
 
 Exit codes:
     0 — all links healthy
@@ -90,7 +39,7 @@ import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from typing import Optional, Protocol
+from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
@@ -104,7 +53,7 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# Site - Directed Graph structure
+# Data structures
 # ---------------------------------------------------------------------------
 
 
@@ -123,8 +72,11 @@ class LinkEdge:
     """A directed link found on a crawled page."""
     origin: str
     href: str
-    fragment: str
-    result: Optional[LinkResult]
+    result: LinkResult
+
+    @property
+    def fragment(self) -> str:
+        return urlparse(self.href).fragment or ""
 
 
 @dataclass
@@ -135,6 +87,20 @@ class PageNode:
     element_ids: set[str] = field(default_factory=set)
     redirect_chain: list[list] = field(default_factory=list)
     outbound_hrefs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CrawlContext:
+    """Immutable environment shared across the entire crawl."""
+    session: aiohttp.ClientSession
+    base_url: str
+    base_host: str
+    timeout: int = 10
+    internal_only: bool = False
+    ext_semaphore: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
+    ext_domain_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    browser: "Browser | None" = None
+    verbose: bool = False
 
 
 def classify_link(href: str, base_host: str) -> str:
@@ -152,12 +118,17 @@ def classify_link(href: str, base_host: str) -> str:
     return "internal"
 
 
+def normalize_internal_path(href: str) -> str:
+    """Normalize an internal URL to a canonical path for deduplication."""
+    parsed = urlparse(href)
+    return parsed.path.rstrip("/") or "/"
+
+
 class SiteDirectedGraph:
     """Graph of pages and links built incrementally during the crawl."""
 
     def __init__(self):
         self.pages: dict[str, PageNode] = {}
-        self.links: list[LinkEdge] = []
         self.route_aliases: dict[str, str] = {}
 
     def has_page(self, route: str) -> bool:
@@ -181,21 +152,15 @@ class SiteDirectedGraph:
     async def traverse_bfs(
         self,
         root_path: str,
-        session: aiohttp.ClientSession,
-        base_url: str,
+        ctx: CrawlContext,
         writer: "ResultWriter",
-        *,
-        base_host: str,
-        timeout: int = 10,
-        ext_semaphore: Optional[asyncio.Semaphore] = None,
-        ext_domain_locks: Optional[dict[str, asyncio.Lock]] = None,
-        browser: "Browser | None" = None,
     ) -> int:
         """
         BFS over internal pages, then evaluate all discovered links.
 
         Phase 1: fetch all reachable internal pages (building the graph).
         Phase 2: evaluate every outbound href in the graph via ``evaluate_link``.
+        When ``ctx.internal_only`` is True, external links are skipped in Phase 2.
 
         Returns the number of pages crawled.
         """
@@ -206,7 +171,7 @@ class SiteDirectedGraph:
         while queue:
             batch, queue = queue, []
             nodes = await asyncio.gather(*(
-                fetch_page(session, path, base_url, self, discover_links=True)
+                fetch_page(ctx, path, self, discover_links=True)
                 for path in batch
             ))
 
@@ -214,28 +179,30 @@ class SiteDirectedGraph:
                 if node is None:
                     continue
                 crawled_count += 1
+                if crawled_count % 5 == 0:
+                    print(f"  Visited {crawled_count} pages...", file=sys.stderr, flush=True)
                 for href in node.outbound_hrefs:
-                    if classify_link(href, base_host) != "internal":
+                    if classify_link(href, ctx.base_host) != "internal":
                         continue
-                    dest = normalize_internal_path(urljoin(base_url, href))
+                    dest = normalize_internal_path(urljoin(ctx.base_url, href))
                     if not self.has_page(dest):
                         queue.append(dest)
 
         # Phase 2: evaluate every outbound href in the graph
-        edges = await asyncio.gather(*(
-            evaluate_link(
-                session, base_url, base_host, self, origin, href,
-                timeout=timeout,
-                ext_semaphore=ext_semaphore,
-                ext_domain_locks=ext_domain_locks,
-                browser=browser,
-            )
+        hrefs_to_eval = (
+            (origin, href)
             for origin, node in self.pages.items()
             for href in node.outbound_hrefs
+            if not ctx.internal_only or classify_link(href, ctx.base_host) == "internal"
+        )
+        edges = await asyncio.gather(*(
+            evaluate_link(ctx, self, origin, href)
+            for origin, href in hrefs_to_eval
         ))
         for edge in edges:
             if edge is not None:
-                self.links.append(edge)
+                if edge.result.status in ("broken", "missing_fragment"):
+                    print(f"  [{edge.result.status}] {edge.origin} \u2192 {edge.href}", file=sys.stderr, flush=True)
                 writer.write_result(edge)
 
         return crawled_count
@@ -246,9 +213,8 @@ class SiteDirectedGraph:
 # ---------------------------------------------------------------------------
 
 async def fetch_page(
-    session: aiohttp.ClientSession,
+    ctx: CrawlContext,
     href: str,
-    base_url: str,
     graph: SiteDirectedGraph,
     *,
     discover_links: bool = False,
@@ -266,18 +232,20 @@ async def fetch_page(
     """
     if graph.has_page(href):
         return graph.get_page(href)
+    if ctx.verbose:
+        print(f"  FETCH {urljoin(ctx.base_url, href)}", file=sys.stderr, flush=True)
     try:
-        current_url = urljoin(base_url, href)
+        current_url = urljoin(ctx.base_url, href)
         html = None
         chain: list[list] = []  # [[route, status_code], ...]
 
         for _ in range(11):  # max 10 redirects
-            async with session.get(
+            async with ctx.session.get(
                 current_url,
                 allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=10),
+                timeout=aiohttp.ClientTimeout(total=ctx.timeout),
             ) as resp:
-                current_url = str(resp.url.raw_path) if base_url.rstrip('/').endswith(resp.url.authority) else resp.url
+                current_url = str(resp.url.raw_path) if ctx.base_url.rstrip('/').endswith(resp.url.authority) else resp.url
                 code = resp.status
                 chain.append([current_url, code])
 
@@ -327,31 +295,14 @@ async def fetch_page(
 
 
 # ---------------------------------------------------------------------------
-# Link classification
-# ---------------------------------------------------------------------------
-
-def normalize_internal_path(href: str) -> str:
-    """Normalize an internal URL to a canonical path for deduplication."""
-    parsed = urlparse(href)
-    return parsed.path.rstrip("/") or "/"
-
-
-# ---------------------------------------------------------------------------
 # Link evaluation
 # ---------------------------------------------------------------------------
 
 async def evaluate_link(
-    session: aiohttp.ClientSession,
-    base_url: str,
-    base_host: str,
+    ctx: CrawlContext,
     graph: SiteDirectedGraph,
     origin: str,
     href: str,
-    *,
-    timeout: int = 10,
-    ext_semaphore: Optional[asyncio.Semaphore] = None,
-    ext_domain_locks: Optional[dict[str, asyncio.Lock]] = None,
-    browser: "Browser | None" = None,
 ) -> Optional[LinkEdge]:
     """
     Evaluate a single link — internal or external.
@@ -360,28 +311,22 @@ async def evaluate_link(
     External links are checked via HTTP with retries.
     Skipped links (mailto, tel, etc.) return None.
     """
-    kind = classify_link(href, base_host)
+    kind = classify_link(href, ctx.base_host)
     if kind == "skip":
         return None
     if kind == "external":
-        return await check_external_link(
-            session, origin, href, timeout,
-            ext_semaphore or asyncio.Semaphore(1),
-            ext_domain_locks if ext_domain_locks is not None else {},
-            browser=browser,
-        )
+        return await check_external_link(ctx, origin, href)
 
     frag = urlparse(href).fragment or ""
-    resolved = urljoin(base_url, href)
+    resolved = urljoin(ctx.base_url, href)
     dest_norm = normalize_internal_path(resolved)
 
     # Fetch destination on demand if not yet in graph
     if not graph.has_page(dest_norm):
-        await fetch_page(session, dest_norm, base_url, graph)
+        await fetch_page(ctx, dest_norm, graph)
 
     dest = graph.get_page(dest_norm)
 
-    # Page doesn't exist or returned error
     if dest is None or dest.status_code != 200:
         result = LinkResult(
             status="broken",
@@ -389,48 +334,33 @@ async def evaluate_link(
             redirect_chain=dest.redirect_chain if dest else [],
             resolution_steps="Remove link or update to valid internal path",
         )
-        return LinkEdge(origin, href, frag, result)
+        return LinkEdge(origin, href, result)
 
     dest_route = dest.final_route
     chain = dest.redirect_chain
-
-    # A redirect only matters if the href's resolved path differs from the
-    # destination's final route — i.e. this specific href would redirect.
     is_redirect = dest_norm != dest_route
 
-    # Fragment validation — immediate, never deferred
-    if frag:
-        if frag not in dest.element_ids:
-            result = LinkResult(
-                status="missing_fragment",
-                destination=dest_route,
-                fragment="",
-                redirect_chain=chain,
-                resolution_steps=f"Fragment '#{frag}' not found on destination page",
-            )
-            return LinkEdge(origin, href, frag, result)
-        # Fragment exists on the destination page
-        status = "redirect" if is_redirect else "ok"
-        resolution = f"Remove link or update href to {dest_route}#{frag}" if is_redirect else ""
+    # Fragment must exist on destination page
+    if frag and frag not in dest.element_ids:
         result = LinkResult(
-            status=status,
+            status="missing_fragment",
             destination=dest_route,
-            fragment=frag,
             redirect_chain=chain,
-            resolution_steps=resolution,
+            resolution_steps=f"Fragment '#{frag}' not found on destination page",
         )
-        return LinkEdge(origin, href, frag, result)
+        return LinkEdge(origin, href, result)
 
-    # No fragment — page-level check only
     status = "redirect" if is_redirect else "ok"
-    resolution = f"Remove link or update href to {dest_route}" if is_redirect else ""
+    dest_display = f"{dest_route}#{frag}" if frag else dest_route
+    resolution = f"Remove link or update href to {dest_display}" if is_redirect else ""
     result = LinkResult(
         status=status,
         destination=dest_route,
+        fragment=frag,
         redirect_chain=chain,
         resolution_steps=resolution,
     )
-    return LinkEdge(origin, href, frag, result)
+    return LinkEdge(origin, href, result)
 
 
 # ---------------------------------------------------------------------------
@@ -438,34 +368,27 @@ async def evaluate_link(
 # ---------------------------------------------------------------------------
 
 MAX_RETRIES = 6
-
-
 async def check_external_link(
-    session: aiohttp.ClientSession,
+    ctx: CrawlContext,
     origin: str,
     href: str,
-    timeout: int,
-    semaphore: asyncio.Semaphore,
-    domain_locks: dict[str, asyncio.Lock],
-    browser: "Browser | None" = None,
 ) -> LinkEdge:
     """Check a single external URL with retries and per-domain rate limiting."""
     domain = urlparse(href).netloc
-    if domain not in domain_locks:
-        domain_locks[domain] = asyncio.Lock()
+    if domain not in ctx.ext_domain_locks:
+        ctx.ext_domain_locks[domain] = asyncio.Lock()
 
-    frag = urlparse(href).fragment or ""
-
+    if ctx.verbose:
+        print(f"  FETCH {href}", file=sys.stderr, flush=True)
     for attempt in range(MAX_RETRIES):
-        async with semaphore:
-            async with domain_locks[domain]:
-                result = await _do_external_check(href, session, timeout)
+        async with ctx.ext_semaphore:
+            async with ctx.ext_domain_locks[domain]:
+                result = await _do_external_check(href, ctx.session, ctx.timeout)
         if result.status == "broken" and attempt < MAX_RETRIES - 1:
             code_val = result.redirect_chain[-1][1] if result.redirect_chain else 0
-            code_str = str(code_val)
             is_transient = (
                 code_val == 0
-                or code_str == "429"
+                or str(code_val) == "429"
                 or code_val >= 500
             )
             if is_transient:
@@ -474,10 +397,10 @@ async def check_external_link(
         break
 
     # Fall back to headless browser for 403s
-    if result.redirect_chain and result.redirect_chain[-1][1] == 403 and browser is not None:
-        result = await _do_browser_check(browser, href, timeout)
+    if result.redirect_chain and result.redirect_chain[-1][1] == 403 and ctx.browser is not None:
+        result = await _do_browser_check(ctx.browser, href, ctx.timeout)
 
-    return LinkEdge(origin, href, frag, result)
+    return LinkEdge(origin, href, result)
 
 
 async def _do_external_check(
@@ -545,18 +468,6 @@ async def _do_external_check(
             resolution_steps=f"HTTP {final_code}; remove link or find replacement URL",
         )
 
-    except asyncio.TimeoutError:
-        return LinkResult(status="broken", destination=url, redirect_chain=chain,
-                          resolution_steps="Request timed out; verify URL manually")
-    except aiohttp.ClientConnectorError:
-        return LinkResult(status="broken", destination=url, redirect_chain=chain,
-                          resolution_steps="Connection refused; verify URL manually")
-    except aiohttp.ClientError as e:
-        if "DNS" in str(e) or "resolve" in str(e).lower():
-            return LinkResult(status="broken", destination=url, redirect_chain=chain,
-                              resolution_steps="Domain does not resolve; remove or replace link")
-        return LinkResult(status="broken", destination=url, redirect_chain=chain,
-                          resolution_steps=f"{type(e).__name__}; verify URL manually")
     except Exception as e:
         msg = str(e).replace("\n", "\\n").replace("\r", "")
         return LinkResult(status="broken", destination=url, redirect_chain=chain,
@@ -627,156 +538,78 @@ def edge_to_row(edge: LinkEdge) -> list[str]:
     ]
 
 
-class ResultStream(Protocol):
-    """Common interface for all output streams."""
-    def write_result(self, edge: LinkEdge) -> None: ...
-    def finish(self) -> None: ...
-
-
-class TreeStream:
-    """Prints broken/missing_fragment results as a tree, one line at a time."""
-
-    def __init__(self):
-        self._file = sys.stdout
-        self._current_origin: Optional[str] = None
-        self._broken_count = 0
-        self._frag_count = 0
-        self._broken_origins: set[str] = set()
-        self._frag_origins: set[str] = set()
-
-    @staticmethod
-    def _origin_to_file(origin: str) -> str:
-        """Convert a route like '/x-api/overview' to 'x-api/overview.mdx'."""
-        f = origin.lstrip("/")
-        return f"{f}.mdx" if f else "index.mdx"
-
-    @staticmethod
-    def _display_href(edge: LinkEdge) -> str:
-        """Truncate an href to its route for tree display."""
-        parsed = urlparse(edge.href)
-        h = parsed.path or edge.href
-        if parsed.fragment:
-            h += "#" + parsed.fragment
-        return h
-
-    def write_result(self, edge: LinkEdge):
-        if edge.result.status not in ("broken", "missing_fragment"):
-            return
-        origin_file = self._origin_to_file(edge.origin)
-        if origin_file != self._current_origin:
-            if self._current_origin is not None:
-                print("", file=self._file, flush=True)
-            self._current_origin = origin_file
-            print(origin_file, file=self._file, flush=True)
-        print(f" \u23bf  {self._display_href(edge)}", file=self._file, flush=True)
-        if edge.result.status == "broken":
-            self._broken_count += 1
-            self._broken_origins.add(edge.origin)
-        else:
-            self._frag_count += 1
-            self._frag_origins.add(edge.origin)
-
-    def finish(self):
-        if self._current_origin is not None:
-            print("", file=self._file)
-        if self._broken_count:
-            print(
-                f"Found {self._broken_count:,} broken links in "
-                f"{len(self._broken_origins)} files - links where the href "
-                f"does not directly resolve to page.",
-                file=self._file,
-            )
-        if self._frag_count:
-            print(
-                f"Found {self._frag_count:,} broken fragments detected "
-                f"\u2014 links where the #fragment target ID doesn't exist "
-                f"on the destination page.",
-                file=self._file,
-            )
-
-
-class CsvStream:
-    """Streams CSV rows incrementally, flushing after each write."""
-
-    def __init__(self, path: Optional[str] = None):
-        if path:
-            self._file = open(path, "w", newline="")
-            self._owns_file = True
-        else:
-            self._file = sys.stdout
-            self._owns_file = False
-        self._writer = csv.writer(self._file)
-        self._writer.writerow(REPORT_HEADERS)
-        self._file.flush()
-
-    def write_result(self, edge: LinkEdge):
-        row = [cell.replace("\n", "\\n").replace("\r", "") for cell in edge_to_row(edge)]
-        self._writer.writerow(row)
-        self._file.flush()
-
-    def finish(self):
-        if self._owns_file:
-            self._file.close()
-
-
-class MdStream:
-    """Streams markdown table rows incrementally, flushing after each write."""
-
-    def __init__(self, path: Optional[str] = None):
-        if path:
-            self._file = open(path, "w")
-            self._owns_file = True
-        else:
-            self._file = sys.stdout
-            self._owns_file = False
-        self._wrote_header = False
-
-    def _fmt_row(self, cells: list[str]) -> str:
-        return "| " + " | ".join(cells) + " |"
-
-    def write_result(self, edge: LinkEdge):
-        if not self._wrote_header:
-            print(self._fmt_row(REPORT_HEADERS), file=self._file, flush=True)
-            print(self._fmt_row(["---"] * len(REPORT_HEADERS)), file=self._file, flush=True)
-            self._wrote_header = True
-        print(self._fmt_row(edge_to_row(edge)), file=self._file, flush=True)
-
-    def finish(self):
-        if self._owns_file:
-            self._file.close()
-
-
 class ResultWriter:
-    """Writes link results to one or more output streams."""
+    """Collects link results and writes them to stdout and optional output files."""
 
-    _FMT_MAP = {"tree": TreeStream, "csv": CsvStream, "table": MdStream}
-    _EXT_MAP = {".md": MdStream, ".csv": CsvStream}
+    _EXT_MAP = {".md": "table", ".csv": "csv"}
 
-    def __init__(self, fmt: str = "tree", output_paths: Optional[list[str]] = None):
-        self._streams: list[ResultStream] = [self._FMT_MAP[fmt]()]
-        for path in (output_paths or []):
-            ext = os.path.splitext(path)[1]
-            stream_cls = self._EXT_MAP.get(ext, CsvStream)
-            self._streams.append(stream_cls(path))
+    def __init__(self, fmt: str = "csv", output_paths: Optional[list[str]] = None):
+        self._fmt = fmt
         self._output_paths = output_paths or []
         self._results: list[LinkEdge] = []
 
     def write_result(self, edge: LinkEdge) -> None:
         self._results.append(edge)
-        for stream in self._streams:
-            stream.write_result(edge)
+
+    def _write_csv(self, file) -> None:
+        writer = csv.writer(file)
+        writer.writerow(REPORT_HEADERS)
+        for edge in self._results:
+            row = [cell.replace("\n", "\\n").replace("\r", "") for cell in edge_to_row(edge)]
+            writer.writerow(row)
+
+    def _write_md(self, file) -> None:
+        def fmt_row(cells: list[str]) -> str:
+            return "| " + " | ".join(cells) + " |"
+        print(fmt_row(REPORT_HEADERS), file=file)
+        print(fmt_row(["---"] * len(REPORT_HEADERS)), file=file)
+        for edge in self._results:
+            print(fmt_row(edge_to_row(edge)), file=file)
+
+    def _write_to(self, fmt: str, file) -> None:
+        if fmt == "csv":
+            self._write_csv(file)
+        else:
+            self._write_md(file)
 
     def finish(self):
-        for s in self._streams:
-            s.finish()
+        # Write to stdout
+        self._write_to(self._fmt, sys.stdout)
+
+        # Write to output files
+        for path in self._output_paths:
+            ext = os.path.splitext(path)[1]
+            fmt = self._EXT_MAP.get(ext, "csv")
+            with open(path, "w", newline="" if fmt == "csv" else "") as f:
+                self._write_to(fmt, f)
 
         for path in self._output_paths:
             print(f"Results written to {path}", file=sys.stderr)
 
         counts = {"ok": 0, "missing_fragment": 0, "redirect": 0, "broken": 0}
+        broken_origins: set[str] = set()
+        frag_origins: set[str] = set()
         for e in self._results:
             s = e.result.status
             counts[s] = counts.get(s, 0) + 1
+            if s == "broken":
+                broken_origins.add(e.origin)
+            elif s == "missing_fragment":
+                frag_origins.add(e.origin)
+
+        if counts["broken"]:
+            print(
+                f"Found {counts['broken']:,} broken links in "
+                f"{len(broken_origins)} pages.",
+                file=sys.stderr,
+            )
+        if counts["missing_fragment"]:
+            print(
+                f"Found {counts['missing_fragment']:,} broken fragments detected "
+                f"\u2014 links where the #fragment target ID doesn't exist "
+                f"on the destination page.",
+                file=sys.stderr,
+            )
 
         sw = max(len(s) for s in counts)
         cw = max(len("{:,}".format(v)) for v in counts.values())
@@ -814,6 +647,7 @@ async def run_crawl(
     timeout: int,
     internal_only: bool,
     use_browser: bool = False,
+    verbose: bool = False,
 ) -> SiteDirectedGraph:
     """
     Run the full crawl and link-checking pipeline.
@@ -837,25 +671,24 @@ async def run_crawl(
                 file=sys.stderr,
             )
 
-        base_host = urlparse(base_url).hostname
         graph = SiteDirectedGraph()
 
         async with aiohttp.ClientSession(
             headers={"User-Agent": "docs-link-checker/1.0"},
             max_field_size=16384,
         ) as session:
-            print("Crawling site for links...", file=sys.stderr)
-            crawled_count = await graph.traverse_bfs(
-                "/",
-                session,
-                base_url,
-                writer,
-                base_host=base_host or "",
+            ctx = CrawlContext(
+                session=session,
+                base_url=base_url,
+                base_host=urlparse(base_url).hostname or "",
                 timeout=timeout,
+                internal_only=internal_only,
                 ext_semaphore=asyncio.Semaphore(concurrency),
-                ext_domain_locks={},
                 browser=browser,
+                verbose=verbose,
             )
+            print("Crawling site for links...", file=sys.stderr)
+            crawled_count = await graph.traverse_bfs("/", ctx, writer)
             print(f"  Crawled {crawled_count} pages total.", file=sys.stderr)
 
         has_broken = writer.finish()
@@ -944,29 +777,26 @@ examples:
     perf_group.add_argument("--timeout", type=int, default=10, help="Per-request timeout in seconds (default: 10).")
     perf_group.add_argument("--no-browser", action="store_true", help="Disable headless browser fallback for 403s.")
 
-    parser.add_argument("--format", choices=["tree", "table", "csv"], default="tree", dest="fmt",
-                        help="Output format for stdout (default: tree).")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Log each fetch to stderr.")
+
+    parser.add_argument("--format", choices=["table", "csv"], default="csv", dest="fmt",
+                        help="Output format for stdout (default: csv).")
     parser.add_argument("-o", "--output", action="append", default=[],
                         help="Write results to file (.csv or .md). Can be repeated.")
 
     return parser
 
 
-async def resolve_base_url(args) -> tuple[str, Optional[subprocess.Popen]]:
-    """Return (base_url, server_proc). Starts a server if --url was not given."""
-    if args.url:
-        return args.url.rstrip("/"), None
-    base_url = f"http://localhost:{args.port}"
-    proc = start_server(args.port, os.path.abspath(args.dir))
-    await wait_for_server(base_url)
-    return base_url, proc
-
-
 async def main():
     args = build_parser().parse_args()
 
-    # 1. Server
-    base_url, server_proc = await resolve_base_url(args)
+    if args.url:
+        base_url = args.url.rstrip("/")
+        server_proc = None
+    else:
+        base_url = f"http://localhost:{args.port}"
+        server_proc = start_server(args.port, os.path.abspath(args.dir))
+        await wait_for_server(base_url)
 
     try:
         # 2. Crawl
@@ -978,6 +808,7 @@ async def main():
             timeout=args.timeout,
             internal_only=args.internal_only,
             use_browser=use_browser,
+            verbose=args.verbose,
         )
     finally:
         if server_proc:
