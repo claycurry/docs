@@ -89,7 +89,6 @@ import os
 import signal
 import subprocess
 import sys
-from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional, Protocol
 from urllib.parse import urljoin, urlparse
@@ -179,12 +178,6 @@ class SiteDirectedGraph:
         self.route_aliases[canonical] = canonical
         return node
 
-    def get_links(self, node: PageNode) -> list[str]:
-        return node.outbound_hrefs
-
-    def add_link(self, edge: LinkEdge) -> None:
-        self.links.append(edge)
-
     async def traverse_bfs(
         self,
         root_path: str,
@@ -243,9 +236,7 @@ class SiteDirectedGraph:
         for edge in edges:
             if edge is not None:
                 self.links.append(edge)
-
-        for origin in self.pages:
-            writer.mark_page_internal_complete(origin)
+                writer.write_result(edge)
 
         return crawled_count
 
@@ -440,43 +431,6 @@ async def evaluate_link(
         resolution_steps=resolution,
     )
     return LinkEdge(origin, href, frag, result)
-
-
-# ---------------------------------------------------------------------------
-# Site crawler
-# ---------------------------------------------------------------------------
-
-async def crawl_site(
-    session: aiohttp.ClientSession,
-    base_url: str,
-    writer: "ResultWriter",
-    *,
-    timeout: int = 10,
-    ext_semaphore: Optional[asyncio.Semaphore] = None,
-    ext_domain_locks: Optional[dict[str, asyncio.Lock]] = None,
-    browser: "Browser | None" = None,
-) -> SiteDirectedGraph:
-    """
-    Crawl the site breadth-first starting from "/", building a SiteDirectedGraph.
-    Evaluates all discovered links (internal and external) after the BFS.
-    """
-    base_host = urlparse(base_url).hostname
-    graph = SiteDirectedGraph()
-
-    crawled_count = await graph.traverse_bfs(
-        "/",
-        session,
-        base_url,
-        writer,
-        base_host=base_host or "",
-        timeout=timeout,
-        ext_semaphore=ext_semaphore,
-        ext_domain_locks=ext_domain_locks,
-        browser=browser,
-    )
-
-    print(f"  Crawled {crawled_count} pages total.", file=sys.stderr)
-    return graph
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +747,7 @@ class MdStream:
 
 
 class ResultWriter:
-    """Buffer results by origin page and flush only when a page is complete."""
+    """Writes link results to one or more output streams."""
 
     _FMT_MAP = {"tree": TreeStream, "csv": CsvStream, "table": MdStream}
     _EXT_MAP = {".md": MdStream, ".csv": CsvStream}
@@ -806,71 +760,13 @@ class ResultWriter:
             self._streams.append(stream_cls(path))
         self._output_paths = output_paths or []
         self._results: list[LinkEdge] = []
-        self._pending_by_origin: dict[str, list[LinkEdge]] = defaultdict(list)
-        self._origin_order: list[str] = []
-        self._known_origins: set[str] = set()
-        self._flushed_origins: set[str] = set()
-        self._internal_complete: set[str] = set()
-        self._external_expected: dict[str, int] = defaultdict(int)
-        self._external_complete: dict[str, int] = defaultdict(int)
-        self._seen_external_pairs: set[tuple[str, str]] = set()
-        self._internal_phase_done = False
-        self._internal_only = False
 
-    def _track_origin(self, origin: str) -> None:
-        if origin not in self._known_origins:
-            self._known_origins.add(origin)
-            self._origin_order.append(origin)
-
-    def note_external_link(self, origin: str, href: str) -> None:
-        self._track_origin(origin)
-        key = (origin, href)
-        if key in self._seen_external_pairs:
-            return
-        self._seen_external_pairs.add(key)
-        self._external_expected[origin] += 1
-
-    def mark_page_internal_complete(self, origin: str) -> None:
-        self._track_origin(origin)
-        self._internal_complete.add(origin)
-        self._flush_ready_pages()
-
-    def complete_internal_phase(self, *, internal_only: bool) -> None:
-        self._internal_phase_done = True
-        self._internal_only = internal_only
-        self._flush_ready_pages()
-
-    def _page_ready(self, origin: str) -> bool:
-        if origin in self._flushed_origins or origin not in self._internal_complete:
-            return False
-        if not self._internal_phase_done:
-            return False
-        if self._internal_only:
-            return True
-        return self._external_complete[origin] >= self._external_expected[origin]
-
-    def _flush_ready_pages(self) -> None:
-        for origin in self._origin_order:
-            if not self._page_ready(origin):
-                continue
-            for edge in self._pending_by_origin.pop(origin, []):
-                for stream in self._streams:
-                    stream.write_result(edge)
-            self._flushed_origins.add(origin)
-
-    def write_result(self, edge: LinkEdge):
-        self._track_origin(edge.origin)
+    def write_result(self, edge: LinkEdge) -> None:
         self._results.append(edge)
-        self._pending_by_origin[edge.origin].append(edge)
-        self._flush_ready_pages()
-
-    def write_external_result(self, edge: LinkEdge) -> None:
-        self.write_result(edge)
-        self._external_complete[edge.origin] += 1
-        self._flush_ready_pages()
+        for stream in self._streams:
+            stream.write_result(edge)
 
     def finish(self):
-        self._flush_ready_pages()
         for s in self._streams:
             s.finish()
 
@@ -923,9 +819,8 @@ async def run_crawl(
     Run the full crawl and link-checking pipeline.
 
     Owns the HTTP session and optional headless browser lifecycle.
-    First crawl the internal site and evaluate internal links. Then check the
-    discovered external links and only flush a page once its required child
-    results are complete.
+    BFS-crawls all internal pages, then evaluates every discovered link
+    (internal and external) against the graph or via HTTP.
     """
     pw_context = None
     browser = None
@@ -942,20 +837,26 @@ async def run_crawl(
                 file=sys.stderr,
             )
 
+        base_host = urlparse(base_url).hostname
+        graph = SiteDirectedGraph()
+
         async with aiohttp.ClientSession(
             headers={"User-Agent": "docs-link-checker/1.0"},
             max_field_size=16384,
         ) as session:
             print("Crawling site for links...", file=sys.stderr)
-            graph = await crawl_site(
-                session, base_url, writer,
+            crawled_count = await graph.traverse_bfs(
+                "/",
+                session,
+                base_url,
+                writer,
+                base_host=base_host or "",
                 timeout=timeout,
                 ext_semaphore=asyncio.Semaphore(concurrency),
                 ext_domain_locks={},
                 browser=browser,
             )
-
-            writer.complete_internal_phase(internal_only=internal_only)
+            print(f"  Crawled {crawled_count} pages total.", file=sys.stderr)
 
         has_broken = writer.finish()
         if has_broken:
